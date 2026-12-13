@@ -380,7 +380,8 @@ function Update-CDriveMetricsDisplay {
         $txtCDriveFree.Text  = "$($cMetrics.FreeGB) GB"
         $progressCDrive.Value = $cMetrics.UsedPercent
         $txtCBarPercent.Text = "$($cMetrics.UsedPercent)% used - $($cMetrics.StatusText)"
-        $txtCBarStatus.Text  = "Drive $driveLetter [$($cMetrics.VolumeLabel)] ($($cMetrics.FileSystem))"
+        $txtCBarStatus.Text  = if ($cMetrics.VolumeLabel) { "$driveLetter $($cMetrics.VolumeLabel)" } else { "Drive $driveLetter" }
+        $txtCBarStatus.ToolTip = "Drive $driveLetter, $($cMetrics.FileSystem)"
         if (-not $global:Jobs.action) { $txtGlobalStat.Text = "$driveLetter $($cMetrics.FreeGB) GB free of $($cMetrics.TotalGB) GB ($($cMetrics.StatusText))" }
         if (-not $Quiet) {
             Log-Console "$driveLetter drive status: $($cMetrics.UsedGB) GB used / $($cMetrics.TotalGB) GB total ($($cMetrics.FreeGB) GB free)"
@@ -635,7 +636,7 @@ function Update-ActionCards {
     foreach ($item in ($global:ScannedCleanupItems | Where-Object { $_.RawBytes -ge 100MB -and $_.Type -ne 'RecycleBin' })) {
         $order = switch ($item.SafetyLevel) { 'Safe' { 0 } 'Optional' { 1 } default { 3 } }
         [void]$cands.Add([PSCustomObject]@{ Order = $order; Bytes = [long]$item.RawBytes; Title = $item.CategoryName; Safety = $item.SafetyLevel; Why = $item.Description
-            Label = $(if ($item.CanSelect) { 'Clean...' } else { 'Needs administrator' }); Kind = 'Clean'; Item = $item; Rule = $null; Path = $item.Target })
+            Label = $(if ($item.CanSelect) { 'Clean...' } else { 'Restart as administrator' }); Kind = 'Clean'; Item = $item; Rule = $null; Path = $item.Target })
     }
     if ($global:SpaceTree) {
         foreach ($node in (Get-BiggestFolders -Root $global:SpaceTree -Max 20 -MinBytes 500MB)) {
@@ -643,7 +644,7 @@ function Update-ActionCards {
             if ($rule -and $rule.Verdict -in 'Command', 'Uninstall') {
                 $label = if ($rule.Verdict -eq 'Command') { (Get-AllowedCommands)[$rule.CommandId].Short } else { 'Open Settings' }
                 if ($rule.CommandId -eq 'DockerPrune' -and -not (Test-DockerEngineRunning)) { $label = 'Start Docker to prune' }
-                if ($rule.RequiresAdmin -and -not $isAdmin) { $label = 'Needs administrator' }
+                if ($rule.RequiresAdmin -and -not $isAdmin) { $label = 'Restart as administrator' }
                 [void]$cands.Add([PSCustomObject]@{ Order = $(if ($rule.Verdict -eq 'Command') { 2 } else { 4 }); Bytes = [long]$node.Bytes; Title = $rule.Title; Safety = $rule.Safety
                     Why = $(if ($rule.Effect) { "$($rule.What)`nEffect: $($rule.Effect)" } else { $rule.What }); Label = $label; Kind = $rule.Verdict; Item = $null; Rule = $rule; Path = $node.Path })
             }
@@ -655,7 +656,7 @@ function Update-ActionCards {
         $drule = Find-SpaceRule -Path (Split-Path -Path $disk.Path -Parent)
         if ($drule) {
             [void]$cands.Add([PSCustomObject]@{ Order = 2; Bytes = [long]$disk.Bytes; Title = "Compact: $($disk.Name)"; Safety = 'Advanced'
-                Why = "$($drule.What)`nEffect: $($drule.Effect)"; Label = $(if ($isAdmin) { 'Compact...' } else { 'Needs administrator' }); Kind = 'Command'; Item = $null; Rule = $drule; Path = $disk.Path })
+                Why = "$($drule.What)`nEffect: $($drule.Effect)"; Label = $(if ($isAdmin) { 'Compact...' } else { 'Restart as administrator' }); Kind = 'Command'; Item = $null; Rule = $drule; Path = $disk.Path })
         }
     }
 
@@ -706,7 +707,7 @@ function Update-ActionCards {
 
 function Invoke-ActionCard {
     param($Card)
-    if ($Card.Label -eq 'Needs administrator') { Restart-AsAdministrator; return }
+    if ($Card.Label -eq 'Restart as administrator') { Restart-AsAdministrator; return }
     switch ($Card.Kind) {
         'Clean'     { Start-CleanCategory -Item $Card.Item }
         'Command'   { Invoke-CommandAction -Id $Card.Rule.CommandId -Param $Card.Rule.Param }
@@ -799,7 +800,7 @@ function Set-ActionBar {
             'Uninstall' { $label = 'Open Settings'; $enabled = $true }
             'System'    { $label = 'Windows-managed' }
         }
-        if ($enabled -and $rule.RequiresAdmin -and -not $isAdmin) { $label = 'Needs administrator' }
+        if ($enabled -and $rule.RequiresAdmin -and -not $isAdmin) { $label = 'Restart as administrator' }
     }
     $ActionBtn.Content = $label
     $ActionBtn.IsEnabled = $enabled -and -not $busy
@@ -967,13 +968,18 @@ function Set-ScanResults {
     $global:ScannedCleanupItems = [System.Collections.ArrayList]@($items)
     Apply-CleanupFilter $global:CurrentFilterGroup
 
-    $previousId = if ($cmbInspectTarget.SelectedItem) { ($cmbInspectTarget.SelectedItem -split " - ")[0].Trim() } else { $null }
+    $previousId = if ($cmbInspectTarget.SelectedItem) { $cmbInspectTarget.SelectedItem.Tag } else { $null }
     $cmbInspectTarget.Items.Clear()
     $totalReclaimable = 0
     foreach ($item in $items) {
         $totalReclaimable += $item.RawBytes
-        $dispLabel = if ($item.RawBytes -gt 0) { "$($item.Id) - $($item.CategoryName) ($($item.DisplaySize))" } else { "$($item.Id) - $($item.CategoryName)" }
-        if (-not $item.Dynamic) { $cmbInspectTarget.Items.Add($dispLabel) | Out-Null }
+        # The label is what people read; the category id travels in Tag
+        if (-not $item.Dynamic) {
+            $opt = New-Object System.Windows.Controls.ComboBoxItem
+            $opt.Content = if ($item.RawBytes -gt 0) { "$($item.CategoryName) ($($item.DisplaySize))" } else { "$($item.CategoryName) (empty)" }
+            $opt.Tag = $item.Id
+            $cmbInspectTarget.Items.Add($opt) | Out-Null
+        }
         if (-not $Merge -and -not $Quiet -and $item.RawBytes -gt 0) {
             Log-Console "Detected $($item.CategoryName): $($item.DisplaySize) ($($item.FileCount)) at $($item.Target)"
         }
@@ -981,7 +987,7 @@ function Set-ScanResults {
     $restore = 0
     if ($previousId) {
         for ($i = 0; $i -lt $cmbInspectTarget.Items.Count; $i++) {
-            if ($cmbInspectTarget.Items[$i] -like "$previousId - *") { $restore = $i; break }
+            if ($cmbInspectTarget.Items[$i].Tag -eq $previousId) { $restore = $i; break }
         }
     }
     if ($cmbInspectTarget.Items.Count -gt 0) { $cmbInspectTarget.SelectedIndex = $restore }
@@ -1185,7 +1191,7 @@ $btnInspectCatFiles.add_Click({
         return
     }
     for ($i = 0; $i -lt $cmbInspectTarget.Items.Count; $i++) {
-        if ($cmbInspectTarget.Items[$i] -like "$($sel.Id) - *") { $cmbInspectTarget.SelectedIndex = $i; break }
+        if ($cmbInspectTarget.Items[$i].Tag -eq $sel.Id) { $cmbInspectTarget.SelectedIndex = $i; break }
     }
     $mainTabControl.SelectedItem = $tabInspector
     $btnRefreshInspectFiles.RaiseEvent((New-Object System.Windows.RoutedEventArgs ([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent)))
@@ -1201,10 +1207,10 @@ $btnFreeSafely.add_Click({ Start-BulkClean -Targets (Get-SafeCleanItems) })
 
 # File Inspector
 $btnRefreshInspectFiles.add_Click({
-    $selTargetStr = $cmbInspectTarget.SelectedItem
-    if (-not $selTargetStr) { return }
-    $targetId = ($selTargetStr -split " - ")[0].Trim()
-    Start-BackgroundJob -Status "Loading file list for $targetId" `
+    if (-not $cmbInspectTarget.SelectedItem) { return }
+    $selTargetStr = [string]$cmbInspectTarget.SelectedItem.Content
+    $targetId = [string]$cmbInspectTarget.SelectedItem.Tag
+    Start-BackgroundJob -Status "Loading the biggest files in $selTargetStr" `
         -Vars @{ TargetId = $targetId } `
         -Context @{ TargetId = $targetId } `
         -Work { Get-CleanableCategoryFiles -TargetId $TargetId -Limit 250 } `
@@ -1247,12 +1253,12 @@ $btnDeleteSingleInspectFile.add_Click({
     }
 })
 $btnPurgeAllInspect.add_Click({
-    $selTargetStr = $cmbInspectTarget.SelectedItem
-    if (-not $selTargetStr) { return }
-    $targetId = ($selTargetStr -split " - ")[0].Trim()
+    if (-not $cmbInspectTarget.SelectedItem) { return }
+    $selTargetStr = [string]$cmbInspectTarget.SelectedItem.Content
+    $targetId = [string]$cmbInspectTarget.SelectedItem.Tag
     if (-not (Confirm-Action "Delete EVERYTHING in '$selTargetStr'?`n`nThis cleans the whole category, not only the files listed in this table. Deleted files do not go to the Recycle Bin." "Confirm clear all")) { return }
     Log-Console "Whole-category cleaning approved by user: $selTargetStr" "WARN"
-    Start-BackgroundJob -Status "Purging $targetId" `
+    Start-BackgroundJob -Status "Cleaning $selTargetStr" `
         -Vars @{ Items = $null; TargetId = $targetId } `
         -Context @{ Title = $targetId; Ids = @($targetId) } `
         -Work $cleanupWork -OnDone {
@@ -1371,9 +1377,12 @@ function Start-MoveAppsLoad {
     Start-BackgroundJob -Status 'Reading installed programs' -Work { Get-MovableApps } -OnDone {
         param($out)
         $rows = @($out | Where-Object { $_ -and $_.Path })
+        $profilePath = [System.Environment]::GetFolderPath('UserProfile')
         foreach ($r in $rows) {
             $key = if ($r.IsMoved -and $r.LinkOk) { 'Moved' } elseif ($r.IsMoved) { 'Admin' } elseif ($r.CanMove -and $r.NeedsAdmin) { 'Admin' } elseif ($r.CanMove) { 'Ready' } else { 'No' }
             $r | Add-Member -NotePropertyName StatusBrush -NotePropertyValue $moveBrushes[$key] -Force
+            $shown = if ($r.Path.StartsWith($profilePath + '', [System.StringComparison]::OrdinalIgnoreCase)) { '~' + $r.Path.Substring($profilePath.Length) } else { $r.Path }   # as in Overview
+            $r | Add-Member -NotePropertyName DisplayPath -NotePropertyValue $shown -Force
         }
         $gridMoveApps.ItemsSource = $rows
         Set-Empty $txtEmptyMoveApps $rows
@@ -1505,8 +1514,8 @@ Set-Empty $txtEmptyHunter @()
 Set-Empty $txtEmptyInspector @()
 Set-Empty $txtEmptyExplorer @()
 Set-Empty $txtEmptyTop @()
-$window.Title = "Diskman - $driveLetter drive space cleaner"
-(Find-Control 'TxtBrandSub').Text = "  |  $driveLetter drive space cleaner"
+$window.Title = "Diskman - free up space on the $driveLetter drive"
+(Find-Control 'TxtBrandSub').Text = "  |  Free up space on the $driveLetter drive"
 Update-CDriveMetricsDisplay
 Update-FreeSafely
 Update-ActionCards

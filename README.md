@@ -83,7 +83,7 @@ powershell -STA -ExecutionPolicy Bypass -File .\src\app.ps1
 
 ```
 +-------------------------------------------------------------------------------------------------+
-| Diskman  |  C: drive space cleaner                          [Restart as Administrator] [Rescan]   |
+| Diskman  |  Free up space on the C: drive                    [Restart as Administrator] [Rescan]   |
 | Total 220.4 GB   Used 211.0 GB   Free 9.4 GB   [||||||||||||||||||||.] 95.7% used - Critical       |
 +-------------------------------------------------------------------------------------------------+
 | [ Overview ] [ Cleaner ] [ Space Explorer ] [ Large Files ] [ File Inspector ]                    |
