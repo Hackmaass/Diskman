@@ -11,6 +11,8 @@ if (Test-Path $modulesPath) {
     }
 }
 
+if (-not (Assert-DiskmanRuntime)) { return }
+
 # Load XAML
 $xamlPath = Join-Path $ScriptDir "xaml\MainWindow.xaml"
 if (-not (Test-Path $xamlPath)) {
@@ -161,6 +163,17 @@ $btnRevealLargeFile        = Find-Control "BtnRevealInExplorer"
 $btnTrashLargeFile         = Find-Control "BtnSendToTrash"
 $btnPermDeleteLargeFile    = Find-Control "BtnPermanentDelete"
 
+# Move Apps
+$tabMoveApps               = Find-Control "TabMoveApps"
+$cmbMoveTarget             = Find-Control "CmbMoveTarget"
+$btnMoveRefresh            = Find-Control "BtnMoveRefresh"
+$gridMoveApps              = Find-Control "GridMoveApps"
+$txtEmptyMoveApps          = Find-Control "TxtEmptyMoveApps"
+$txtMoveSelected           = Find-Control "TxtMoveSelected"
+$btnMoveOpen               = Find-Control "BtnMoveOpen"
+$btnMoveBack               = Find-Control "BtnMoveBack"
+$btnMoveApp                = Find-Control "BtnMoveApp"
+
 # Internal State
 $global:ScannedCleanupItems = [System.Collections.ArrayList]@()
 $global:CurrentFilterGroup  = "All"
@@ -211,10 +224,13 @@ function Format-Count { param([long]$N) return $N.ToString('N0') }
 
 # Functions copied into the worker by definition, so this works uncompiled and in the single-file release
 $workerFunctions = @(
-    'Format-Bytes', 'Test-IsSubpathOrEqual', 'Test-ReparsePoint', 'Test-WindowsServicingActive', 'Test-PathSafety',
+    'Format-Bytes', 'Test-IsSubpathOrEqual', 'Test-ReparsePoint', 'Get-CloudSyncRoots', 'Test-WindowsServicingActive', 'Test-PathSafety',
     'Get-FolderSizeFast', 'Get-CleanableTargets', 'Scan-SmartCleanupItems', 'Get-CleanableCategoryFiles',
     'Invoke-ExecuteCleanup', 'Invoke-ExecuteCategoryCleanup', 'Find-LargeFiles', 'Scan-DriveTree',
-    'Get-AllowedCommands', 'Invoke-AllowedCommand', 'Invoke-VhdCompact', 'Get-CompactableDisks', 'New-DiskpartCompactScript', 'New-DiskpartDetachScript',
+    'Get-AllowedCommands', 'Invoke-AllowedCommand', 'Invoke-VhdCompact', 'Get-CompactableDisks', 'New-DiskpartCompactScript', 'New-DiskpartDetachScript', 'New-LockedScriptFile',
+    'Get-AppMoveRoots', 'Get-MoveTargetDrives', 'Get-MovedAppsRecordPath', 'Get-MovedApps', 'Save-MovedApps', 'Get-ServiceBinaryPaths',
+    'Find-ReparseInside', 'Test-AppMoveSource', 'Invoke-AppCopy', 'Set-MirroredAccess', 'Test-NeedsAdminToMove', 'Get-RunningFrom',
+    'Invoke-AppMove', 'Invoke-AppMoveBack', 'Get-MovableApps', 'Test-InternalMoveDrive', 'Test-MovePathLength',
     'Get-ScanParallelism', 'Find-TreeNode', 'Find-AppCaches', 'Test-AppCacheExcluded', 'Get-AppCacheKind', 'Get-AppCacheGroupKey', 'Get-SpaceCategory'
 )
 
@@ -222,7 +238,7 @@ $workerFunctions = @(
 $actionControls = @(
     $btnSelectRec, $btnSelectAll, $btnClearSel, $btnScanClean, $btnRunCleanup, $btnCleanSingleCategory,
     $btnRefreshInspectFiles, $btnDeleteSingleInspectFile, $btnPurgeAllInspect,
-    $btnHuntScan, $btnTrashLargeFile, $btnPermDeleteLargeFile, $btnFreeSafely
+    $btnHuntScan, $btnTrashLargeFile, $btnPermDeleteLargeFile, $btnFreeSafely, $btnMoveRefresh
 )
 
 function Update-BusyState {
@@ -234,6 +250,7 @@ function Update-BusyState {
     $panelScan.Visibility = if ($scanBusy) { 'Visible' } else { 'Collapsed' }
     Show-OverviewSelection
     Show-SpaceSelection
+    Show-MoveSelection
     if (-not $actionBusy) { Update-FreeSafely }
 }
 
@@ -241,6 +258,11 @@ function Stop-BackgroundJob {
     param([string]$Slot)
     $job = $global:Jobs[$Slot]
     if (-not $job) { return }
+    # Moving a program renames its folder and creates a link: stopping between those steps would break the program
+    if ($job.Context['NoCancel']) {
+        Log-Console "$($job.Status) cannot be stopped safely. It will finish, or undo itself if something fails." "WARN"
+        return
+    }
     $job.Context['Cancelled'] = $true
     if ($Slot -eq 'scan') {
         # The walker checks this flag and returns the partial tree normally
@@ -289,6 +311,8 @@ $jobTimer.add_Tick({
             & $job.OnDone $output $job.Context
         }
     }
+    # Move Apps opened while another action ran (such as the startup scan): load it now that the slot is free
+    if (-not $global:Jobs.action -and -not $global:MoveAppsLoaded -and $mainTabControl.SelectedItem -eq $tabMoveApps) { Start-MoveAppsLoad }
     if (-not $global:Jobs.action -and -not $global:Jobs.scan) { $jobTimer.Stop() }
 })
 
@@ -1312,6 +1336,124 @@ $btnPermDeleteLargeFile.add_Click({
     }
 })
 
+# Move Apps
+$global:MoveAppsLoaded = $false
+$moveBrushes = @{
+    Moved = $brushConverter.ConvertFromString('#2EC4B6'); Ready = $brushConverter.ConvertFromString('#EDEDED')
+    Admin = $brushConverter.ConvertFromString('#FFB703'); No = $brushConverter.ConvertFromString('#A1A1AA')
+}
+
+function Update-MoveTargets {
+    $keep = if ($cmbMoveTarget.SelectedItem) { $cmbMoveTarget.SelectedItem.Root } else { $null }
+    $cmbMoveTarget.Items.Clear()
+    foreach ($d in (Get-MoveTargetDrives | Sort-Object FreeBytes -Descending)) {
+        $label = if ($d.Label) { "$($d.Root.TrimEnd('\')) $($d.Label)" } else { $d.Root.TrimEnd('\') }
+        $item = New-Object System.Windows.Controls.ComboBoxItem
+        $item.Content = "$label  ($(Format-Bytes $d.FreeBytes) free)"
+        $item.Tag = $d.Root
+        $cmbMoveTarget.Items.Add($item) | Out-Null
+        if ($d.Root -eq $keep -or $null -eq $cmbMoveTarget.SelectedItem) { $cmbMoveTarget.SelectedItem = $item }
+    }
+    $cmbMoveTarget.IsEnabled = $cmbMoveTarget.Items.Count -gt 0
+}
+
+function Start-MoveAppsLoad {
+    if ($global:Jobs.action) { Log-Console "Wait for `"$($global:Jobs.action.Status)`" to finish, then refresh the list." "WARN"; return }
+    $global:MoveAppsLoaded = $true   # attempted: a failed load is retried with Refresh list, never in a loop
+    Update-MoveTargets
+    $txtEmptyMoveApps.Text = 'Reading the installed programs...'
+    Set-Empty $txtEmptyMoveApps @()
+    Start-BackgroundJob -Status 'Reading installed programs' -Work { Get-MovableApps } -OnDone {
+        param($out)
+        $rows = @($out | Where-Object { $_ -and $_.Path })
+        foreach ($r in $rows) {
+            $key = if ($r.IsMoved) { 'Moved' } elseif ($r.CanMove -and $r.NeedsAdmin) { 'Admin' } elseif ($r.CanMove) { 'Ready' } else { 'No' }
+            $r | Add-Member -NotePropertyName StatusBrush -NotePropertyValue $moveBrushes[$key] -Force
+        }
+        $gridMoveApps.ItemsSource = $rows
+        Set-Empty $txtEmptyMoveApps $rows
+        if ($rows.Count -eq 0) { $txtEmptyMoveApps.Text = "No programs were found in Program Files or AppData\Local\Programs on the $driveLetter drive." }
+        if ($cmbMoveTarget.Items.Count -eq 0) {
+            $txtMoveSelected.Text = "There is no second internal drive to move programs to. Programs can only move to a fixed NTFS drive inside this PC, never a USB or network drive (the program would break when it is unplugged)."
+        }
+        $n = @($rows | Where-Object CanMove).Count
+        Log-Console "Found $($rows.Count) programs on the $driveLetter drive; $n can be moved." "SUCCESS"
+        Show-MoveSelection
+    }
+}
+
+function Show-MoveSelection {
+    $sel = $gridMoveApps.SelectedItem
+    $busy = [bool]$global:Jobs.action
+    $btnMoveOpen.IsEnabled = [bool]$sel
+    $btnMoveBack.IsEnabled = $sel -and $sel.IsMoved -and -not $busy
+    $target = $cmbMoveTarget.SelectedItem
+    $btnMoveApp.Content = if ($target) { "Move to $($target.Tag.TrimEnd('\'))" } else { 'Move' }
+    $btnMoveApp.IsEnabled = $sel -and $sel.CanMove -and $target -and -not $busy
+    if ($sel -and $sel.CanMove -and $sel.NeedsAdmin -and -not $isAdmin) { $btnMoveApp.Content = 'Restart as Administrator to move' }
+    if (-not $sel) {
+        if ($cmbMoveTarget.Items.Count -gt 0) { $txtMoveSelected.Text = 'Select a program to see what moving it does.' }
+        return
+    }
+    $txtMoveSelected.Text = if ($sel.IsMoved) { "$($sel.Name) ($($sel.DisplaySize)) runs from $($sel.NewPath). Move back returns it to $($sel.Path)." }
+        elseif ($sel.CanMove -and $target) { "$($sel.Name) ($($sel.DisplaySize)) will move to $($target.Tag.TrimEnd('\')) and free $($sel.DisplaySize) on $driveLetter. It keeps working from its usual location." }
+        else { "$($sel.Name): $($sel.Status)" }
+}
+
+$mainTabControl.add_SelectionChanged({
+    param($sender, $e)
+    # SelectionChanged bubbles up from every grid and list inside the tabs; react only to the tab strip itself
+    if ($e.OriginalSource -ne $mainTabControl) { return }
+    if ($mainTabControl.SelectedItem -ne $tabMoveApps -or $global:MoveAppsLoaded) { return }
+    if ($global:Jobs.action) {
+        $txtEmptyMoveApps.Text = "Waiting for `"$($global:Jobs.action.Status)`" to finish, then the installed programs will be listed."
+        Set-Empty $txtEmptyMoveApps @()
+    } else { Start-MoveAppsLoad }
+})
+$btnMoveRefresh.add_Click({ Start-MoveAppsLoad })
+$gridMoveApps.add_SelectionChanged({ Show-MoveSelection })
+$cmbMoveTarget.add_SelectionChanged({ Show-MoveSelection })
+$btnMoveOpen.add_Click({
+    $sel = $gridMoveApps.SelectedItem
+    if ($sel) { $p = if ($sel.IsMoved -and (Test-Path -LiteralPath $sel.NewPath)) { $sel.NewPath } else { $sel.Path }; Start-Process explorer.exe -ArgumentList "`"$p`"" }
+})
+$btnMoveApp.add_Click({
+    $sel = $gridMoveApps.SelectedItem; $target = $cmbMoveTarget.SelectedItem
+    if (-not $sel -or -not $sel.CanMove -or -not $target) { return }
+    if ($sel.NeedsAdmin -and -not $isAdmin) { Restart-AsAdministrator; return }
+    $drive = $target.Tag.TrimEnd('\')
+    $msg = "Move $($sel.Name) to the $drive drive?`n`nFrom: $($sel.Path)`nTo:     $($drive)\Diskman Moved Apps\...`nSize:  $($sel.DisplaySize)`n`n" +
+           "Close $($sel.Name) first. Diskman copies it, checks every file, then removes it from $driveLetter and leaves a link, so shortcuts, settings and updates keep working.`n`n" +
+           "Keep the $drive drive in this PC: the program will not start without it. You can move it back from this tab at any time."
+    if (-not (Confirm-Action $msg "Move $($sel.Name)" 'Question')) { return }
+    Start-BackgroundJob -Status "Moving $($sel.Name) to $drive" -Context @{ NoCancel = $true } `
+        -Vars @{ P = $sel.Path; D = $target.Tag } `
+        -Work { Invoke-AppMove -Path $P -DriveRoot $D -OnLine { param($t) $LogQueue.Enqueue(@($t, 'INFO')) } } `
+        -OnDone {
+            param($out)
+            $r = @($out | Where-Object { $_ -is [hashtable] }) | Select-Object -Last 1
+            if ($r -and $r.Success) { Log-Console $r.Message 'SUCCESS' }
+            else { $m = if ($r) { $r.Message } else { 'The move did not report a result. Check the log above.' }; Log-Console $m 'ERROR'; Show-Info $m 'Diskman' 'Warning' }
+            Start-MoveAppsLoad
+        }
+})
+$btnMoveBack.add_Click({
+    $sel = $gridMoveApps.SelectedItem
+    if (-not $sel -or -not $sel.IsMoved) { return }
+    if ($sel.NeedsAdmin -and -not $isAdmin) { Restart-AsAdministrator; return }
+    if (-not (Confirm-Action "Move $($sel.Name) back to $($sel.Path)?`n`nThis needs $($sel.DisplaySize) free on $driveLetter. Close $($sel.Name) first." "Move back $($sel.Name)" 'Question')) { return }
+    Start-BackgroundJob -Status "Moving $($sel.Name) back to $driveLetter" -Context @{ NoCancel = $true } `
+        -Vars @{ P = $sel.Path } `
+        -Work { Invoke-AppMoveBack -Path $P -OnLine { param($t) $LogQueue.Enqueue(@($t, 'INFO')) } } `
+        -OnDone {
+            param($out)
+            $r = @($out | Where-Object { $_ -is [hashtable] }) | Select-Object -Last 1
+            if ($r -and $r.Success) { Log-Console $r.Message 'SUCCESS' }
+            else { $m = if ($r) { $r.Message } else { 'Move back did not report a result. Check the log above.' }; Log-Console $m 'ERROR'; Show-Info $m 'Diskman' 'Warning' }
+            Start-MoveAppsLoad
+        }
+})
+
 # Overview and Space Explorer
 $gridTopFolders.add_SelectionChanged({ Show-OverviewSelection })
 $btnOverviewOpen.add_Click({ Open-RowInExplorer $gridTopFolders.SelectedItem })
@@ -1371,12 +1513,46 @@ $window.add_ContentRendered({
     }
 })
 
+# An unexpected error in a click handler must not close the window mid-operation: log it (screen + audit file) and carry on
+$window.Dispatcher.add_UnhandledException({
+    param($sender, $e)
+    Log-Console "Unexpected error: $($e.Exception.Message). Diskman kept running; please report this with the audit log." "ERROR"
+    $e.Handled = $true
+})
+
+# F5 rescans, as everywhere else in Windows
+$window.add_PreviewKeyDown({
+    param($sender, $e)
+    if ($e.Key -eq 'F5' -and $btnTopQuickScan.IsEnabled) { Start-FullRescan; $e.Handled = $true }
+})
+
 # Do not let the window close in the middle of a delete without asking
 $window.add_Closing({
     param($sender, $e)
+    if ($global:Jobs.action -and $global:Jobs.action.Context['NoCancel']) {
+        Show-Info "$($global:Jobs.action.Status) is still running. Closing now could leave the program unusable, so please wait until it finishes."
+        $e.Cancel = $true
+        return
+    }
     if ($global:Jobs.action -or $global:Jobs.scan) {
         if (-not (Confirm-Action "An operation is still running. Closing now stops it part-way.`n`nClose anyway?" "Diskman")) { $e.Cancel = $true }
     }
+})
+
+# Fit small screens (1366x768, or 1920x1080 at 150% scaling leaves ~1280x690): never open larger than the usable area
+$workArea = [System.Windows.SystemParameters]::WorkArea
+$window.MinWidth  = [math]::Min($window.MinWidth, $workArea.Width)
+$window.MinHeight = [math]::Min($window.MinHeight, $workArea.Height)
+$window.Width     = [math]::Min($window.Width, $workArea.Width)
+$window.Height    = [math]::Min($window.Height, $workArea.Height)
+# On short windows the log gives up height so the lists and their action buttons stay visible; on normal ones the
+# Cleaner's explanation cards (what is deleted, why it is safe, what happens next) get room for several lines
+$rowLog = Find-Control "RowLog"
+$borderCategoryDetails = Find-Control "BorderCategoryDetails"
+$window.add_SizeChanged({
+    $short = $window.ActualHeight -lt 760
+    $rowLog.Height = New-Object System.Windows.GridLength ($(if ($short) { 64 } else { 96 }))
+    $borderCategoryDetails.Height = if ($short) { 116 } else { 168 }
 })
 
 # Show Window

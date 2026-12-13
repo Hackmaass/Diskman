@@ -1,7 +1,6 @@
 # One-pass directory size tree for the Overview and Space Explorer, plus the accounting that makes every byte of "used" visible.
 # Compiled C# because a PowerShell loop over a million files is minutes slower. Loaded once per process.
-if (-not ('Diskman.TreeScan' -as [type])) {
-    Add-Type -TypeDefinition @'
+Add-DiskmanType -TypeName 'Diskman.TreeScan' -Source @'
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -78,7 +77,6 @@ namespace Diskman {
     }
 }
 '@
-}
 
 # Spinning disks lose time to parallel seeks; SSD/NVMe benefit from many threads. Unknown stays in the middle.
 function Get-ScanParallelism {
@@ -148,6 +146,9 @@ function Get-SpaceCategory {
     $prefixes = New-Object System.Collections.Generic.List[object]
     $add = { param($p, $c) if ($p) { $prefixes.Add(@($p.TrimEnd('\'), $c)) } }
     foreach ($f in 'Documents', 'Desktop', 'Downloads', 'Pictures', 'Videos', 'Music') { & $add "$profile\$f" 'Your files' }
+    # Known folders redirected elsewhere (OneDrive folder backup) and the OneDrive roots themselves are the user's files too
+    foreach ($f in 'MyDocuments', 'Desktop', 'MyPictures', 'MyVideos', 'MyMusic') { & $add ([System.Environment]::GetFolderPath($f)) 'Your files' }
+    foreach ($od in @($env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial)) { & $add $od 'Your files' }
     foreach ($p in $pf, $pf86, $pd, "$local\Programs", "$local\Packages", $roaming, $local) { & $add $p 'Apps and games' }
     foreach ($f in 'Docker', 'Arduino15', 'Android', 'Python') { & $add "$local\$f" 'Developer tools' }
     foreach ($f in 'npm', 'Code', 'Cursor', 'JetBrains', 'uv') { & $add "$roaming\$f" 'Developer tools' }

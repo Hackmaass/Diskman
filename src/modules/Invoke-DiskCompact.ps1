@@ -54,6 +54,23 @@ function New-DiskpartDetachScript {
     return "select vdisk file=`"$Path`"`r`ndetach vdisk noerr`r`nexit`r`n"
 }
 
+# Writes a diskpart script and returns a read handle that blocks every writer and delete until it is disposed.
+# %TEMP% is writable by the same user's non-elevated programs; without the lock one could swap the file before
+# elevated diskpart reads it. The content is checked through the locked handle, so a swap before locking is caught too.
+function New-LockedScriptFile {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Text)
+    [System.IO.File]::WriteAllText($Path, $Text, [System.Text.Encoding]::ASCII)
+    $lock = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    $buffer = New-Object byte[] ([int][math]::Min($lock.Length, 1MB))
+    $read = $lock.Read($buffer, 0, $buffer.Length)
+    if ([System.Text.Encoding]::ASCII.GetString($buffer, 0, $read) -cne $Text) {
+        $lock.Dispose()
+        throw "The diskpart script at $Path was changed by another program before it could be locked. Nothing was run."
+    }
+    return $lock
+}
+
 function Invoke-VhdCompact {
     [CmdletBinding()]
     param([string]$Path, [scriptblock]$OnLine = $null)
@@ -96,19 +113,24 @@ function Invoke-VhdCompact {
     $scriptFile = Join-Path $tmpDir ("diskman_compact_" + [guid]::NewGuid().ToString('N') + ".txt")
     $detachFile = Join-Path $tmpDir ("diskman_detach_" + [guid]::NewGuid().ToString('N') + ".txt")
     $failed = $false
+    $lock = $null
     try {
-        [System.IO.File]::WriteAllText($scriptFile, (New-DiskpartCompactScript -Path $disk.Path), [System.Text.Encoding]::ASCII)
+        $lock = New-LockedScriptFile -Path $scriptFile -Text (New-DiskpartCompactScript -Path $disk.Path)
         & $say "Compacting $($disk.Name) ($(Format-Bytes -Bytes $before)). This can take several minutes..."
         $output = @(& diskpart.exe /s $scriptFile 2>&1 | ForEach-Object { "$_" })
         $exit = $LASTEXITCODE
         foreach ($line in $output) { if ($line.Trim()) { & $say $line } }
         # The exit code decides (diskpart's messages are translated, so their text cannot be relied on)
         $failed = ($exit -ne 0)
+    } catch {
+        & $say "$($_.Exception.Message)"
+        $failed = $true
     } finally {
+        if ($lock) { $lock.Dispose(); $lock = $null }
         try {
-            [System.IO.File]::WriteAllText($detachFile, (New-DiskpartDetachScript -Path $disk.Path), [System.Text.Encoding]::ASCII)
+            $lock = New-LockedScriptFile -Path $detachFile -Text (New-DiskpartDetachScript -Path $disk.Path)
             & diskpart.exe /s $detachFile 2>&1 | Out-Null
-        } catch {}
+        } catch {} finally { if ($lock) { $lock.Dispose() } }
         Remove-Item -LiteralPath $scriptFile, $detachFile -Force -ErrorAction SilentlyContinue
     }
     if ($failed) {

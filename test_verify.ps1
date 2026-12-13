@@ -7,6 +7,8 @@ Write-Host "==========================================================" -Foregro
 # Safety net: allow-listed commands (hibernation off, DISM, diskpart...) are only reported, never executed, even if this runs elevated
 $env:DISKMAN_DRY_RUN = '1'
 $testFailures = 0
+# A test that throws must fail the run, never end it early looking green
+trap { Write-Host "  [FAIL] The suite crashed: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)" -ForegroundColor Red; exit 1 }
 function Assert-Test {
     param(
         [string]$TestName,
@@ -35,6 +37,7 @@ Write-Host "`n[1/9] Testing Module Ingestion..." -ForegroundColor Yellow
 . (Join-Path $ScriptDir "src\modules\Get-SpaceRules.ps1")
 . (Join-Path $ScriptDir "src\modules\Find-AppCaches.ps1")
 . (Join-Path $ScriptDir "src\modules\Invoke-DiskCompact.ps1")
+. (Join-Path $ScriptDir "src\modules\Move-InstalledApps.ps1")
 Assert-Test "Module Ingestion" $true "All modules loaded successfully."
 
 # 2. Test Path Safety Engine (Comprehensive Safety Matrix)
@@ -98,6 +101,11 @@ Assert-Test "Approve SoftwareDistribution\Download for conditional cleanup" ($re
 
 $resDeliveryOpt = Test-PathSafety -Path "$sysRoot\SoftwareDistribution\DeliveryOptimization"
 Assert-Test "Approve SoftwareDistribution\DeliveryOptimization" ($resDeliveryOpt.Safe) $resDeliveryOpt.Reason
+
+# Crash dump folders are the only new Windows sub-areas; look-alike siblings and traversal stay blocked
+Assert-Test "Approve Windows\LiveKernelReports and Windows\Minidump" ((Test-PathSafety -Path "$sysRoot\LiveKernelReports\WATCHDOG\a.dmp").Safe -and (Test-PathSafety -Path "$sysRoot\Minidump\0101-01.dmp").Safe)
+Assert-Test "Block look-alike siblings (LiveKernelReportsX, Logs)" (-not (Test-PathSafety -Path "$sysRoot\LiveKernelReportsX").Safe -and -not (Test-PathSafety -Path "$sysRoot\Logs").Safe)
+Assert-Test "Block Path Traversal (Minidump\..\System32)" (-not (Test-PathSafety -Path "$sysRoot\Minidump\..\System32\config").Safe)
 
 # H. Path Traversal bypass tests
 $resTraversal1 = Test-PathSafety -Path "$sysRoot\Temp\..\WinSxS"
@@ -566,6 +574,8 @@ try {
     & $mk 'Editor\CachedData\z.bin' 2
     & $mk 'Claude-Data\app\Cache\Cache_Data\index' 0
     & $mk 'Claude-Data\app\Cache\Cache_Data\data_0' 2
+    & $mk 'Mozilla\Firefox\Profiles\ab12.default-release\cache2\entries\E0F1' 2
+    & $mk 'Mozilla\Firefox\Profiles\ab12.default-release\cache2\index' 0
 
     Assert-Test "A bare 'Cache' folder without Cache_Data\index is not a cache" ($null -eq (Get-AppCacheKind -Path (Join-Path $cacheBox 'Decoy\Cache')))
     Assert-Test "A real Chromium Cache folder is recognised" ($null -ne (Get-AppCacheKind -Path (Join-Path $cacheBox 'Chromish\User Data\Default\Cache')))
@@ -577,6 +587,8 @@ try {
     Assert-Test "Detection finds the fake Chromium app with its cache folders and nothing else" ($chrom -and @($chrom.Targets).Count -eq 4 -and -not (@($chrom.Targets) -match 'Login Data'))
     Assert-Test "A group containing a service worker cache is Optional; plain caches are Safe" ($chrom.SafetyLevel -eq 'Optional' -and $editor.SafetyLevel -eq 'Safe')
     Assert-Test "The VS Code-style app is found only because settings.json exists" ($editor -and @($editor.Targets).Count -eq 1)
+    $firefox = $found | Where-Object { $_.CategoryName -like 'Firefox*' }
+    Assert-Test "A Firefox profile cache (cache2\entries) is detected as one Safe Firefox item" ($firefox -and $firefox.SafetyLevel -eq 'Safe' -and @($firefox.Targets).Count -eq 1 -and $firefox.Targets[0] -like '*\cache2')
     Assert-Test "The decoy folder and Claude-Data are never in the results" (-not (@($found | ForEach-Object { $_.Targets }) -match 'Decoy|Claude-Data'))
     Assert-Test "Detected items look like cleanup items (id, bytes, Dynamic flag)" ($chrom.Id -like 'App:*' -and $chrom.RawBytes -ge 6MB -and $chrom.Dynamic -eq $true)
 
@@ -615,6 +627,18 @@ if (-not $isAdminNow -and $compactable.Count -gt 0) {
     $adminMsg = New-Object System.Collections.Generic.List[string]
     $adminCode = Invoke-VhdCompact -Path $compactable[0].Path -OnLine { param($t) $adminMsg.Add($t) }
     Assert-Test "Compacting a real registered disk is refused when not elevated" ($adminCode -eq -1 -and ($adminMsg -join ' ') -match 'Administrator')
+}
+$lockFile = Join-Path ([System.IO.Path]::GetTempPath()) "diskman_locktest_$([guid]::NewGuid().ToString('N')).txt"
+$lockHandle = $null
+try {
+    $lockHandle = New-LockedScriptFile -Path $lockFile -Text "select vdisk file=`"C:\x.vhdx`"`r`n"
+    $writeBlocked = $false; try { [System.IO.File]::WriteAllText($lockFile, 'clean') } catch { $writeBlocked = $true }
+    $deleteBlocked = $false; try { [System.IO.File]::Delete($lockFile) } catch { $deleteBlocked = $true }
+    $readOk = $false; try { $fs = [System.IO.File]::Open($lockFile, 'Open', 'Read', 'ReadWrite'); $fs.Dispose(); $readOk = $true } catch {}
+    Assert-Test "The elevated diskpart script cannot be rewritten or deleted while locked, but can still be read" ($writeBlocked -and $deleteBlocked -and $readOk -and ([System.IO.File]::ReadAllText($lockFile) -match 'select vdisk'))
+} finally {
+    if ($lockHandle) { $lockHandle.Dispose() }
+    Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue
 }
 Assert-Test "CompactDisk consent says Docker Desktop must be quit" ((Get-AllowedCommands).CompactDisk.Consent -match 'Docker Desktop must be quit' -and (Get-AllowedCommands).CompactDisk.RequiresAdmin)
 Assert-Test "DockerPrune consent says Docker Desktop must be running" ((Get-AllowedCommands).DockerPrune.Consent -match 'must be running')
@@ -685,6 +709,128 @@ $sysMetrics = Get-CDriveMetrics
 Assert-Test "Drive metrics describe the Windows drive" ($null -ne $sysMetrics -and $sysMetrics.TotalGB -gt 0)
 Assert-Test "System space rows carry a Settings link for Windows leftovers when present" (@(Get-SystemSpace -Root $null -Elevated $false | Where-Object { $_.PSObject.Properties['Uri'] }).Count -ge 1)
 
+# 8d. Cloud sync safety, known-folder redirection
+Write-Host "`n[8d] Testing cloud-sync safety and redirected known folders..." -ForegroundColor Yellow
+
+$realRoots = Get-CloudSyncRoots
+Assert-Test "Cloud sync roots are read without error and never include a drive root" (@($realRoots | Where-Object { $_.Length -le 3 }).Count -eq 0) "Roots: $($realRoots -join '; ')"
+$script:CloudSyncRoots = @('C:\FakeSyncRoot\Dropbox')
+Assert-Test "Bulk gate blocks a registered sync root (any client, not only OneDrive)" (-not (Test-PathSafety -Path 'C:\FakeSyncRoot\Dropbox\cache\a.bin').Safe)
+Assert-Test "Single-file gate blocks a registered sync root" (-not (Test-PathSafety -Path 'C:\FakeSyncRoot\Dropbox\movie.mkv' -SingleFile).Safe)
+Assert-Test "A sibling of a sync root is not blocked by it" ((Test-PathSafety -Path 'C:\FakeSyncRoot\Other\movie.mkv' -SingleFile).Safe)
+$script:CloudSyncRoots = $null
+
+$cloudBox = Join-Path $env:PUBLIC "Diskman_CloudTest_$([System.Guid]::NewGuid().ToString('N'))"
+try {
+    New-Item -ItemType Directory -Path $cloudBox -Force | Out-Null
+    $bytes = New-Object byte[] (1.5MB)
+    [System.IO.File]::WriteAllBytes((Join-Path $cloudBox 'local.zip'), $bytes)
+    [System.IO.File]::WriteAllBytes((Join-Path $cloudBox 'placeholder.zip'), $bytes)
+    [System.IO.File]::SetAttributes((Join-Path $cloudBox 'placeholder.zip'), [System.IO.FileAttributes]::Offline)
+    $cloudFound = @(Find-LargeFiles -TargetPath $cloudBox -MinSizeBytes 1MB)
+    Assert-Test "Large Files skips cloud placeholders (Offline) but lists local files" ((@($cloudFound | Where-Object Name -eq 'local.zip').Count -eq 1) -and (@($cloudFound | Where-Object Name -eq 'placeholder.zip').Count -eq 0))
+} finally {
+    if (Test-Path -LiteralPath $cloudBox) { Remove-Item -LiteralPath $cloudBox -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+$docsAdvice = Get-GenericAdvice -Path "$profileDir\Documents\Taxes"
+Assert-Test "A local Documents folder is 'your files' even when Documents is redirected to OneDrive" ($docsAdvice.Verdict -eq 'Review' -and $docsAdvice.Title -like 'Your files*')
+
+# 8e. Startup robustness: full drive (no usable %TEMP%), preflight
+Write-Host "`n[8e] Testing startup robustness (full-drive compile fallback, preflight)..." -ForegroundColor Yellow
+Assert-Test "Preflight passes in a normal session" (Assert-DiskmanRuntime)
+$utilsPath = Join-Path $ScriptDir 'src\modules\00-Utils.ps1'
+$probeType = 'Diskman.FallbackProbe' + [guid]::NewGuid().ToString('N')
+$probe = ". '$utilsPath'; `$env:TEMP = 'C:\Windows\System32\config\diskman-no-such-dir'; `$env:TMP = `$env:TEMP; " +
+         "Add-DiskmanType -TypeName '$probeType' -Source 'namespace Diskman { public static class $($probeType.Split('.')[1]) { public static int V = 7; } }' 3>`$null; " +
+         "'V=' + [$probeType]::V; 'TEMP restored=' + (`$env:TEMP -like '*diskman-no-such-dir')"
+$probeOut = (& powershell.exe -NoProfile -EncodedCommand ([Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($probe))) 2>&1) -join ' '
+Assert-Test "With an unusable %TEMP% (full drive) the helpers still compile via another folder, and TEMP is restored" ($probeOut -match 'V=7' -and $probeOut -match 'TEMP restored=True') "Output: $probeOut"
+$leftovers = @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady } | ForEach-Object { Get-ChildItem -LiteralPath $_.RootDirectory.FullName -Directory -Filter 'DiskmanTemp-*' -ErrorAction SilentlyContinue })
+Assert-Test "The fallback leaves no DiskmanTemp-* folder behind" ($leftovers.Count -eq 0) "Left: $($leftovers.FullName -join '; ')"
+
+# 8f. Move Apps: copy, verify, junction, move back, rollback
+Write-Host "`n[8f] Testing Move Apps (move, move back, locked files, refusals)..." -ForegroundColor Yellow
+Assert-Test "Keep-list: NVIDIA software is never offered for moving" (-not (Test-AppMoveSource -Path "$pfDir\NVIDIA Corporation\Foo").Ok)
+Assert-Test "Windows folders are never offered for moving" (-not (Test-AppMoveSource -Path "$($env:SystemRoot)\System32").Ok)
+Assert-Test "Move targets are internal NTFS drives other than the Windows drive" (@(Get-MoveTargetDrives | Where-Object { $_.Root -ieq "$($env:SystemDrive)\" }).Count -eq 0)
+$movable = @(Get-MovableApps -RecordPath (Join-Path $env:TEMP "diskman_none_$([guid]::NewGuid().ToString('N')).json"))
+Assert-Test "The installed-app list loads, and nothing on the keep-list is movable" (@($movable | Where-Object { $_.CanMove -and $_.Path -match '\\(NVIDIA|Microsoft|Windows)' }).Count -eq 0) "Rows: $($movable.Count), movable: $(@($movable | Where-Object CanMove).Count)"
+
+$moveDrive = Get-MoveTargetDrives | Where-Object { $_.FreeBytes -gt 500MB } | Select-Object -First 1
+if (-not $moveDrive) {
+    Write-Host "  [SKIP] Move Apps round trip needs a second internal NTFS drive" -ForegroundColor DarkYellow
+} else {
+    $moveBox = Join-Path $env:PUBLIC "Diskman_MoveTest_$([guid]::NewGuid().ToString('N'))"
+    $moveRoot = Join-Path $moveBox 'Programs'
+    $fakeApp = Join-Path $moveRoot 'FakeApp'
+    $moveRec = Join-Path $moveBox 'moved.json'
+    $movedTo = Join-Path $moveDrive.Root ("Diskman Moved Apps\" + $fakeApp.Substring(3))
+    $moveLock = $null
+    try {
+        New-Item -ItemType Directory -Path (Join-Path $fakeApp 'data'), (Join-Path $fakeApp 'sub\deep') -Force | Out-Null
+        [System.IO.File]::WriteAllBytes((Join-Path $fakeApp 'app.exe'), (New-Object byte[] 1MB))
+        [System.IO.File]::WriteAllBytes((Join-Path $fakeApp 'sub\deep\x.bin'), (New-Object byte[] 2MB))
+        Set-Content -Path (Join-Path $fakeApp 'data\cfg.ini') -Value 'setting=1'
+        $moveVars = @{ P = $fakeApp; D = $moveDrive.Root; R = $moveRoot; J = $moveRec }
+
+        $mv = Invoke-InWorker -Script 'Invoke-AppMove -Path $P -DriveRoot $D -AllowedRoots @($R) -RecordPath $J' -Vars $moveVars | Select-Object -Last 1
+        Assert-Test "Move: succeeds through the worker and reports the new location" ($mv.Success -and $mv.NewPath -eq $movedTo) "Message: $($mv.Message)"
+        Assert-Test "Move: the old path is now a link and the app's files open through it" ((Test-ReparsePoint -Path $fakeApp).IsReparsePoint -and ((Get-Content -LiteralPath (Join-Path $fakeApp 'data\cfg.ini')) -eq 'setting=1') -and (Test-Path -LiteralPath (Join-Path $movedTo 'sub\deep\x.bin')))
+        Assert-Test "Move: the C: copy is gone and the move is recorded" ((-not (Test-Path -LiteralPath "$fakeApp.diskman-moving")) -and @(Get-MovedApps -RecordPath $moveRec).Count -eq 1)
+        $container = Join-Path $moveDrive.Root ("Diskman Moved Apps\" + $moveRoot.Substring(3))
+        Assert-Test "Move: the moved-apps folder keeps the source's permissions, not the other drive's defaults" ((Get-Acl -LiteralPath $container).AreAccessRulesProtected)
+        Assert-Test "Move: a moved app is not offered for moving again" (-not (Test-AppMoveSource -Path $fakeApp -AllowedRoots @($moveRoot)).Ok)
+
+        $back = Invoke-InWorker -Script 'Invoke-AppMoveBack -Path $P -RecordPath $J' -Vars $moveVars | Select-Object -Last 1
+        Assert-Test "Move back: restores a real folder with every file, removes the copy and the record" ($back.Success -and -not (Test-ReparsePoint -Path $fakeApp).IsReparsePoint -and (Test-Path -LiteralPath (Join-Path $fakeApp 'sub\deep\x.bin')) -and -not (Test-Path -LiteralPath $movedTo) -and @(Get-MovedApps -RecordPath $moveRec).Count -eq 0) "Message: $($back.Message)"
+
+        # A file in use (app still open): nothing may change
+        $moveLock = [System.IO.File]::Open((Join-Path $fakeApp 'app.exe'), 'Open', 'Read', 'Read')
+        $locked = Invoke-InWorker -Script 'Invoke-AppMove -Path $P -DriveRoot $D -AllowedRoots @($R) -RecordPath $J' -Vars $moveVars | Select-Object -Last 1
+        $moveLock.Dispose(); $moveLock = $null
+        Assert-Test "Locked file: the move is refused and fully undone (folder intact, no link, no copy, no record)" ((-not $locked.Success) -and -not (Test-ReparsePoint -Path $fakeApp).IsReparsePoint -and (Test-Path -LiteralPath (Join-Path $fakeApp 'app.exe')) -and -not (Test-Path -LiteralPath $movedTo) -and @(Get-MovedApps -RecordPath $moveRec).Count -eq 0) "Message: $($locked.Message)"
+
+        # Move back must not touch a folder that is a real folder again (the app was reinstalled)
+        $keep = Join-Path $moveBox 'copy'; New-Item -ItemType Directory -Path $keep -Force | Out-Null; Set-Content -Path (Join-Path $keep 'k.txt') -Value 'k'
+        Save-MovedApps -Records @([PSCustomObject]@{ Name = 'FakeApp'; OriginalPath = $fakeApp; NewPath = $keep; Bytes = 1; MovedAt = '2026-01-01' }) -RecordPath $moveRec
+        $refuse = Invoke-AppMoveBack -Path $fakeApp -RecordPath $moveRec
+        Assert-Test "Move back refuses when the old path is a normal folder again, and deletes nothing" ((-not $refuse.Success) -and (Test-Path -LiteralPath (Join-Path $keep 'k.txt')) -and (Test-Path -LiteralPath (Join-Path $fakeApp 'app.exe')))
+
+        # Failure after the link exists (record file cannot be written): every step must be undone
+        $badRec = Join-Path $moveBox 'rec-is-a-folder'; New-Item -ItemType Directory -Path $badRec -Force | Out-Null
+        $late = Invoke-AppMove -Path $fakeApp -DriveRoot $moveDrive.Root -AllowedRoots @($moveRoot) -RecordPath $badRec
+        Assert-Test "Failure after the link was made: link removed, original folder back with every file, copy deleted" ((-not $late.Success) -and $late.Message -match 'Nothing was changed' -and -not (Test-ReparsePoint -Path $fakeApp).IsReparsePoint -and (Test-Path -LiteralPath (Join-Path $fakeApp 'sub\deep\x.bin')) -and -not (Test-Path -LiteralPath "$fakeApp.diskman-moving") -and -not (Test-Path -LiteralPath $movedTo)) "Message: $($late.Message)"
+
+        Assert-Test "Without long-path support, a file whose new path passes 260 characters is refused before copying" ((-not (Test-MovePathLength -Path $fakeApp -Extra 250 -LongPathsEnabled $false)) -and (Test-MovePathLength -Path $fakeApp -Extra 5 -LongPathsEnabled $false))
+        Assert-Test "USB, network and virtual drives are never move targets (only disks on an internal bus)" (@(Get-MoveTargetDrives).Count -eq @([System.IO.DriveInfo]::GetDrives() | Where-Object { Test-InternalMoveDrive -Drive $_ }).Count -and -not (Test-InternalMoveDrive -Drive $null))
+
+        # A link planted inside the moved-apps folder would send the program elsewhere: refuse
+        $plantTarget = Join-Path $moveBox 'planted'; New-Item -ItemType Directory -Path $plantTarget -Force | Out-Null
+        $plantAt = Join-Path $moveDrive.Root ("Diskman Moved Apps\" + $moveBox.Substring(3))
+        if (Test-Path -LiteralPath $plantAt) { Remove-Item -LiteralPath $plantAt -Recurse -Force }   # this test's own folder from the moves above
+        New-Item -ItemType Directory -Path (Split-Path -Parent $plantAt) -Force | Out-Null
+        cmd /c "mklink /J `"$plantAt`" `"$plantTarget`"" | Out-Null
+        $planted = Invoke-AppMove -Path $fakeApp -DriveRoot $moveDrive.Root -AllowedRoots @($moveRoot) -RecordPath $moveRec
+        [System.IO.Directory]::Delete($plantAt, $false)
+        Assert-Test "A link planted in the moved-apps folder on the other drive stops the move" ((-not $planted.Success) -and $planted.Message -match 'link' -and -not (Test-ReparsePoint -Path $fakeApp).IsReparsePoint -and @(Get-ChildItem -LiteralPath $plantTarget -Force).Count -eq 0) "Message: $($planted.Message)"
+
+        $elsewhere = Join-Path $moveBox 'elsewhere'; New-Item -ItemType Directory -Path $elsewhere -Force | Out-Null
+        cmd /c "mklink /J `"$(Join-Path $fakeApp 'lnk')`" `"$elsewhere`"" | Out-Null
+        Assert-Test "A program folder containing a link is not moved" (-not (Test-AppMoveSource -Path $fakeApp -AllowedRoots @($moveRoot)).Ok)
+        Assert-Test "A folder outside the allowed roots is not moved" (-not (Test-AppMoveSource -Path $fakeApp -AllowedRoots @('C:\Nowhere')).Ok)
+    } finally {
+        if ($moveLock) { $moveLock.Dispose() }
+        foreach ($j in @($fakeApp, (Join-Path $fakeApp 'lnk'))) { if ((Test-ReparsePoint -Path $j).IsReparsePoint -and (Test-Path -LiteralPath $j)) { try { [System.IO.Directory]::Delete($j, $false) } catch {} } }
+        if (Test-Path -LiteralPath $moveBox) { Remove-Item -LiteralPath $moveBox -Recurse -Force -ErrorAction SilentlyContinue }
+        # Remove the test's folders on the other drive, then its empty parents (never a folder that holds real moved apps)
+        $testTop = Join-Path $moveDrive.Root ("Diskman Moved Apps\" + $moveBox.Substring(3))
+        if (Test-Path -LiteralPath $testTop) { Remove-Item -LiteralPath $testTop -Recurse -Force -ErrorAction SilentlyContinue }
+        $up = Split-Path -Parent $testTop
+        while ($up -and $up.Length -gt 3 -and (Test-Path -LiteralPath $up) -and @(Get-ChildItem -LiteralPath $up -Force).Count -eq 0) { Remove-Item -LiteralPath $up -Force; $up = Split-Path -Parent $up }
+    }
+}
+
 # 9. Standalone Compilation & Release AST Parsing
 Write-Host "`n[9/9] Compiling Standalone Distribution Bundle & Syntax Verification..." -ForegroundColor Yellow
 & (Join-Path $ScriptDir "Compile.ps1")
@@ -707,6 +853,14 @@ if (Test-Path $releaseFile) {
 
     $firstChar = if ($rawBytes.Length -gt 0) { [char]$rawBytes[0] } else { '' }
     Assert-Test "Compiled bundle begins with ASCII comment '#' (0x23)" ($firstChar -eq '#') "First char: '$firstChar'"
+
+    # The release header in an MTA host started with irm | iex (no script path): it must relaunch by fetching the release, not read a file
+    $releaseText = [System.IO.File]::ReadAllText($releaseFile)
+    $header = $releaseText.Substring(0, $releaseText.IndexOf('Add-Type'))
+    $relaunchProbe = 'function powershell.exe { "RELAUNCH: $args" }' + "`n" + $header
+    $relaunchOut = (& powershell.exe -NoProfile -MTA -EncodedCommand ([Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($relaunchProbe))) 2>&1) -join ' '
+    Assert-Test "Release relaunches in STA from irm | iex (MTA host, no file)" ($relaunchOut -match 'RELAUNCH: -NoProfile -STA .*irm ''https://raw\.githubusercontent\.com/.*diskman\.ps1'' \| iex') "Output: $relaunchOut"
+    Assert-Test "Release runs the startup preflight before loading the window" ($releaseText.IndexOf('Assert-DiskmanRuntime)) { return }') -gt 0 -and $releaseText.IndexOf('Assert-DiskmanRuntime)) { return }') -lt $releaseText.IndexOf('[xml]$xaml = $embeddedXaml'))
 } else {
     Assert-Test "Release file generated at $releaseFile" $false
 }

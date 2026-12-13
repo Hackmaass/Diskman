@@ -195,7 +195,9 @@ function Get-GenericAdvice {
         foreach ($f in 'Desktop', 'MyDocuments', 'MyPictures', 'MyVideos', 'MyMusic') {
             $kf = [System.Environment]::GetFolderPath($f); if ($kf) { $ownFolders += $kf.TrimEnd('\') }
         }
-        $ownFolders += "$profileDir\Downloads"
+        # Literal profile folders too: with OneDrive folder backup the known folders point into OneDrive, but the local ones still exist
+        foreach ($f in 'Desktop', 'Documents', 'Downloads', 'Pictures', 'Videos', 'Music') { $ownFolders += "$profileDir\$f" }
+        $ownFolders = @($ownFolders | Select-Object -Unique)
         $script:AdviceContext = @{
             Profile = $profileDir
             Local   = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData).TrimEnd('\')

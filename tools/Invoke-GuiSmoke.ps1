@@ -1,5 +1,5 @@
 # Developer tool: launches the real app from a scratch copy of src/, lets the scans finish, takes screenshots of each
-# tab (default size and the 950x700 minimum), writes a summary and closes the window. Read-only: it never cleans anything.
+# tab (Overview at the default size, then every tab at the 900x640 minimum), writes a summary and closes the window. Read-only: it never cleans anything.
 # Usage: powershell -NoProfile -STA -ExecutionPolicy Bypass -File tools\Invoke-GuiSmoke.ps1 [-OutDir <folder>] [-TimeoutSeconds 600]
 param(
     [string]$OutDir = (Join-Path ([System.IO.Path]::GetTempPath()) "diskman_smoke_out"),
@@ -39,6 +39,8 @@ $smoke.add_Tick({
     $global:Tick++
     $idle = (-not $global:Jobs.action) -and (-not $global:Jobs.scan)
     if ($global:Tick -eq 20) { & $shot "1_scanning" }
+    # Open Move Apps while the startup scan holds the action slot: the list must still load once the scan ends
+    if (-not $global:MoveOpened -and $global:Jobs.action -and $global:Tick -lt 8) { $global:MoveOpened = $true; $global:MoveBusyAtOpen = [bool]$global:Jobs.action; $mainTabControl.SelectedItem = $tabMoveApps; $global:MoveWaitText = $txtEmptyMoveApps.Text }
     $wait = { if ($global:Jobs.scan -or $global:Jobs.action) { 'wait' } }
     $waitAction = { if ($global:Jobs.action) { 'wait' } }
     $makeSandboxItem = {
@@ -62,11 +64,16 @@ $smoke.add_Tick({
     $note = { param($t) $t | Out-File (Join-Path $outDir "summary.txt") -Append }
     $steps = @(
         { "scan finished after $([int]((Get-Date) - $global:T0).TotalSeconds)s" | Out-File (Join-Path $outDir "summary.txt") },
-        { $gridTopFolders.SelectedIndex = 0 },
-        { & $shot "2_overview_default" },
-        { $window.Width = 950; $window.Height = 700 },
+        { & $note ("MOVE TAB OPENED DURING SCAN: busyThen=$global:MoveBusyAtOpen waitText=[$global:MoveWaitText] loadedAfter=$(@($gridMoveApps.ItemsSource).Count -gt 0)"); $mainTabControl.SelectedItem = $tabOverview },
         { },
-        { & $shot "3_overview_min"; $window.Width = 1140; $window.Height = 800; $mainTabControl.SelectedItem = $tabExplorer },
+        { $gridTopFolders.SelectedIndex = 0 },
+        { & $shot "2_overview_default"; $mainTabControl.SelectedItem = $tabCleaner },
+        { },
+        { & $shot "2b_cleaner_default"; $mainTabControl.SelectedItem = $tabOverview },
+        { },
+        { $window.Width = 900; $window.Height = 640 },
+        { },
+        { & $shot "3_overview_min"; $mainTabControl.SelectedItem = $tabExplorer },
         { },
         { & $shot "4_explorer"; $gridSpace.SelectedIndex = 0; Enter-SpaceRow },
         { },
@@ -76,7 +83,12 @@ $smoke.add_Tick({
         { },
         { & $shot "7_large_files"; $mainTabControl.SelectedItem = $tabInspector },
         { },
-        { & $shot "8_inspector"; $mainTabControl.SelectedItem = $tabOverview },
+        { & $shot "8_inspector"; $mainTabControl.SelectedItem = $tabMoveApps },
+        $waitAction,
+        { $rows = @($gridMoveApps.ItemsSource); $gridMoveApps.SelectedItem = ($rows | Where-Object CanMove | Select-Object -First 1)
+          & $note ("MOVE APPS: rows=$($rows.Count) movable=$(@($rows | Where-Object CanMove).Count) targets=$($cmbMoveTarget.Items.Count) button=[$($btnMoveApp.Content)] enabled=$($btnMoveApp.IsEnabled) text=[$($txtMoveSelected.Text)]") },
+        { },
+        { & $shot "8b_move_apps"; $mainTabControl.SelectedItem = $tabOverview },
         {
             $drive = Get-DriveState
             $rows = Get-SpaceAccounting -Root $global:SpaceTree -UsedBytes $drive.Used -Elevated $isAdmin

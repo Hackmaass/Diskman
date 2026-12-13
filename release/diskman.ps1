@@ -5,13 +5,61 @@
 
 if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne "STA") {
     Write-Host "Restarting Diskman in STA apartment mode for WPF..." -ForegroundColor Cyan
-    powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -Command "& { `$script = [System.IO.File]::ReadAllText('$PSCommandPath'); Invoke-Expression `$script }"
+    # Started with irm | iex there is no file to relaunch, so the release is fetched again
+    if ($PSCommandPath) { powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File "$PSCommandPath" }
+    else { powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -Command "irm 'https://raw.githubusercontent.com/Hackmaass/Diskman/main/release/diskman.ps1' | iex" }
     return
 }
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml, System.Windows.Forms, Microsoft.VisualBasic -ErrorAction SilentlyContinue
 
 # --- Module: 00-Utils.ps1 ---
+# Compiles a C# helper once per process. Add-Type compiles through %TEMP%, which fails when C: is completely full:
+# exactly when Diskman is needed most. Then it retries with a fresh, uniquely named temp folder on a drive that has room.
+function Add-DiskmanType {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$TypeName, [Parameter(Mandatory = $true)][string]$Source)
+
+    if ($TypeName -as [type]) { return }
+    try { Add-Type -TypeDefinition $Source -ErrorAction Stop; return } catch { $firstError = $_.Exception.Message }
+
+    $oldTemp = $env:TEMP; $oldTmp = $env:TMP
+    $sysDrive = if ($env:SystemDrive) { $env:SystemDrive.TrimEnd('\') + '\' } else { 'C:\' }
+    $drives = @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady -and $_.AvailableFreeSpace -gt 64MB } |
+        Sort-Object -Property @{ Expression = { $_.Name -ieq $sysDrive } })   # other drives first: the system drive is the full one
+    foreach ($d in $drives) {
+        # A new GUID-named folder, so removing it afterwards can never touch anything that was already there
+        $dir = Join-Path $d.RootDirectory.FullName ("DiskmanTemp-" + [guid]::NewGuid().ToString('N'))
+        try {
+            New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+            $env:TEMP = $dir; $env:TMP = $dir
+            Add-Type -TypeDefinition $Source -ErrorAction Stop
+            return
+        } catch {
+        } finally {
+            $env:TEMP = $oldTemp; $env:TMP = $oldTmp
+            Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Write-Warning "Could not compile $TypeName ($firstError)"
+}
+
+# Startup check: say in plain words why Diskman cannot run, instead of failing deep inside a scan
+function Assert-DiskmanRuntime {
+    [CmdletBinding()]
+    param()
+    $problem = $null
+    if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+        $problem = "PowerShell is restricted on this PC ($($ExecutionContext.SessionState.LanguageMode) mode, usually set by an organisation's security policy). Diskman cannot run here. Use Settings > System > Storage instead."
+    } elseif (-not ('Diskman.FastSize' -as [type]) -or -not ('Diskman.TreeScan' -as [type])) {
+        $problem = "Diskman could not prepare its scanner. This happens when drive $($env:SystemDrive) is completely full (Windows cannot create temporary files) or when security software blocks PowerShell from compiling code.`n`nFree a little space first: empty the Recycle Bin (right-click it on the desktop, Empty Recycle Bin) or move a large file out of Downloads, then start Diskman again."
+    }
+    if (-not $problem) { return $true }
+    Write-Host "`n[X] $problem`n" -ForegroundColor Red
+    try { [System.Windows.MessageBox]::Show($problem, 'Diskman cannot start', 'OK', 'Error') | Out-Null } catch {}
+    return $false
+}
+
 function Format-Bytes {
     [CmdletBinding()]
     param([long]$Bytes)
@@ -274,6 +322,26 @@ function Test-WindowsServicingActive {
     }
 }
 
+# Folders a cloud client keeps in sync (OneDrive, Dropbox, iCloud, Box...): deleting a file there deletes the cloud copy too.
+# Windows registers every Cloud Files sync root under SyncRootManager, so no client name is hardcoded. Read once per process.
+function Get-CloudSyncRoots {
+    [CmdletBinding()]
+    param()
+    if ($null -ne $script:CloudSyncRoots) { return $script:CloudSyncRoots }
+    $roots = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @($env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial)) { if ($p) { $roots.Add($p.TrimEnd('\')) } }
+    try {
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        foreach ($key in (Get-ChildItem -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager' -ErrorAction Stop)) {
+            $p = (Get-ItemProperty -Path (Join-Path $key.PSPath 'UserSyncRoots') -Name $sid -ErrorAction SilentlyContinue).$sid
+            if ($p) { $roots.Add(([string]$p).TrimEnd('\')) }
+        }
+    } catch {}
+    # A drive root as a sync root would block the whole drive; keep only real folders
+    $script:CloudSyncRoots = @($roots | Where-Object { $_.Length -gt 3 } | Select-Object -Unique)
+    return $script:CloudSyncRoots
+}
+
 function Test-PathSafety {
     [CmdletBinding()]
     param(
@@ -426,6 +494,8 @@ function Test-PathSafety {
                 (Join-Path $sysRoot "Temp"),
                 (Join-Path $sysRoot "Logs\CBS"),
                 (Join-Path $sysRoot "Logs\DISM"),
+                (Join-Path $sysRoot "LiveKernelReports"),
+                (Join-Path $sysRoot "Minidump"),
                 (Join-Path $sysRoot "SoftwareDistribution\Download"),
                 (Join-Path $sysRoot "SoftwareDistribution\DeliveryOptimization")
             )
@@ -493,6 +563,11 @@ function Test-PathSafety {
         $oneDrivePattern = [System.Management.Automation.WildcardPattern]::Escape($userProfile) + '\OneDrive*'
         if ($normalized -ilike $oneDrivePattern) {
             return @{ Safe = $false; Reason = "Path is inside a OneDrive synced folder." }
+        }
+        foreach ($syncRoot in (Get-CloudSyncRoots)) {
+            if (Test-IsSubpathOrEqual -Candidate $normalized -Parent $syncRoot) {
+                return @{ Safe = $false; Reason = "Path is inside a cloud-synced folder ($syncRoot): deleting it would delete the cloud copy too." }
+            }
         }
 
         # -------------------------------------------------------------
@@ -564,6 +639,11 @@ function Get-AppCacheKind {
     switch -Regex ($leaf) {
         '^Cache$' {
             if ((& $has 'Cache_Data\index') -or ((& $has 'index') -and (& $has 'data_0'))) { return @{ Safety = 'Safe'; Kind = 'web cache' } }
+            return $null
+        }
+        '^cache2$' {
+            # Firefox / Thunderbird HTTP cache (Profiles\<name>\cache2\entries)
+            if (& $has 'entries') { return @{ Safety = 'Safe'; Kind = 'web cache' } }
             return $null
         }
         '^(GPUCache|GrShaderCache|DawnCache|DawnGraphiteCache|DawnWebGPUCache)$' {
@@ -791,7 +871,8 @@ function Find-LargeFiles {
             
             # Check direct files
             foreach ($f in $dInfo.EnumerateFiles()) {
-                if ($f.Length -ge $MinSizeBytes) {
+                # Cloud placeholders (Offline, RecallOnOpen, RecallOnDataAccess) use no disk space, and deleting one deletes the cloud copy
+                if ($f.Length -ge $MinSizeBytes -and ([int]$f.Attributes -band 0x441000) -eq 0) {
                     # Safety check on file: block critical OS files
                     $safety = Test-PathSafety -Path $f.FullName -SingleFile
                     if (-not $safety.Safe) { continue }
@@ -1085,7 +1166,9 @@ function Get-GenericAdvice {
         foreach ($f in 'Desktop', 'MyDocuments', 'MyPictures', 'MyVideos', 'MyMusic') {
             $kf = [System.Environment]::GetFolderPath($f); if ($kf) { $ownFolders += $kf.TrimEnd('\') }
         }
-        $ownFolders += "$profileDir\Downloads"
+        # Literal profile folders too: with OneDrive folder backup the known folders point into OneDrive, but the local ones still exist
+        foreach ($f in 'Desktop', 'Documents', 'Downloads', 'Pictures', 'Videos', 'Music') { $ownFolders += "$profileDir\$f" }
+        $ownFolders = @($ownFolders | Select-Object -Unique)
         $script:AdviceContext = @{
             Profile = $profileDir
             Local   = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData).TrimEnd('\')
@@ -1298,6 +1381,23 @@ function New-DiskpartDetachScript {
     return "select vdisk file=`"$Path`"`r`ndetach vdisk noerr`r`nexit`r`n"
 }
 
+# Writes a diskpart script and returns a read handle that blocks every writer and delete until it is disposed.
+# %TEMP% is writable by the same user's non-elevated programs; without the lock one could swap the file before
+# elevated diskpart reads it. The content is checked through the locked handle, so a swap before locking is caught too.
+function New-LockedScriptFile {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)][string]$Text)
+    [System.IO.File]::WriteAllText($Path, $Text, [System.Text.Encoding]::ASCII)
+    $lock = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    $buffer = New-Object byte[] ([int][math]::Min($lock.Length, 1MB))
+    $read = $lock.Read($buffer, 0, $buffer.Length)
+    if ([System.Text.Encoding]::ASCII.GetString($buffer, 0, $read) -cne $Text) {
+        $lock.Dispose()
+        throw "The diskpart script at $Path was changed by another program before it could be locked. Nothing was run."
+    }
+    return $lock
+}
+
 function Invoke-VhdCompact {
     [CmdletBinding()]
     param([string]$Path, [scriptblock]$OnLine = $null)
@@ -1340,19 +1440,24 @@ function Invoke-VhdCompact {
     $scriptFile = Join-Path $tmpDir ("diskman_compact_" + [guid]::NewGuid().ToString('N') + ".txt")
     $detachFile = Join-Path $tmpDir ("diskman_detach_" + [guid]::NewGuid().ToString('N') + ".txt")
     $failed = $false
+    $lock = $null
     try {
-        [System.IO.File]::WriteAllText($scriptFile, (New-DiskpartCompactScript -Path $disk.Path), [System.Text.Encoding]::ASCII)
+        $lock = New-LockedScriptFile -Path $scriptFile -Text (New-DiskpartCompactScript -Path $disk.Path)
         & $say "Compacting $($disk.Name) ($(Format-Bytes -Bytes $before)). This can take several minutes..."
         $output = @(& diskpart.exe /s $scriptFile 2>&1 | ForEach-Object { "$_" })
         $exit = $LASTEXITCODE
         foreach ($line in $output) { if ($line.Trim()) { & $say $line } }
         # The exit code decides (diskpart's messages are translated, so their text cannot be relied on)
         $failed = ($exit -ne 0)
+    } catch {
+        & $say "$($_.Exception.Message)"
+        $failed = $true
     } finally {
+        if ($lock) { $lock.Dispose(); $lock = $null }
         try {
-            [System.IO.File]::WriteAllText($detachFile, (New-DiskpartDetachScript -Path $disk.Path), [System.Text.Encoding]::ASCII)
+            $lock = New-LockedScriptFile -Path $detachFile -Text (New-DiskpartDetachScript -Path $disk.Path)
             & diskpart.exe /s $detachFile 2>&1 | Out-Null
-        } catch {}
+        } catch {} finally { if ($lock) { $lock.Dispose() } }
         Remove-Item -LiteralPath $scriptFile, $detachFile -Force -ErrorAction SilentlyContinue
     }
     if ($failed) {
@@ -1493,8 +1598,7 @@ function Remove-ItemPermanently {
 # --- Module: Invoke-SmartCleanup.ps1 ---
 # Folder sizing is the hot path (hundreds of thousands of files): a small compiled walker is ~100x faster than a
 # PowerShell loop. Loaded once per process; the background worker runspace shares it.
-if (-not ('Diskman.FastSize' -as [type])) {
-    Add-Type -TypeDefinition @'
+Add-DiskmanType -TypeName 'Diskman.FastSize' -Source @'
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -1522,7 +1626,6 @@ namespace Diskman {
     }
 }
 '@
-}
 
 function Get-FolderSizeFast {
     param(
@@ -1688,6 +1791,54 @@ function Get-CleanableTargets {
             WhatGetsDeleted   = 'Diagnostic log files (dism.log) generated by Deployment Image Servicing and Management in C:\Windows\Logs\DISM.'
             SafetyExplanation = 'Safe (Admin): Historical servicing text logs from DISM operations.'
             Consequences      = 'None. Fresh logs are created when DISM is executed in the future.'
+            SafetyBadge       = 'SAFE'
+            Type              = 'DirectoryContents'
+            SafetyLevel       = 'Safe'
+            Recommended       = $true
+            RequiresAdmin     = $true
+        },
+        @{
+            Id                = 'SystemWER'
+            Group             = 'Windows & System'
+            Category          = 'System Error Reports (all users)'
+            Icon              = '[LOG]'
+            Path              = (Join-Path $progData 'Microsoft\Windows\WER')
+            Description       = 'Error reports and crash data Windows collected for every user and service'
+            WhatGetsDeleted   = 'Queued and archived Windows Error Reporting reports (often with memory dumps) in C:\ProgramData\Microsoft\Windows\WER.'
+            SafetyExplanation = 'Safe (Admin): Diagnostic reports only, the same files Disk Cleanup removes as "System error reports". No program or setting depends on them.'
+            Consequences      = 'None. Reports of past crashes can no longer be sent to Microsoft or the app vendor.'
+            SafetyBadge       = 'SAFE'
+            Type              = 'DirectoryContents'
+            SafetyLevel       = 'Safe'
+            Recommended       = $true
+            RequiresAdmin     = $true
+        },
+        @{
+            Id                = 'LiveKernelReports'
+            Group             = 'Windows & System'
+            Category          = 'Live Kernel Reports (driver hang dumps)'
+            Icon              = '[DUMP]'
+            Path              = (Join-Path $sysRoot 'LiveKernelReports')
+            Description       = 'Memory dumps Windows writes when a driver (often the graphics driver) stops responding'
+            WhatGetsDeleted   = 'Kernel diagnostic dumps (.dmp) written after driver timeouts, in C:\Windows\LiveKernelReports. Single files are often 1-2 GB.'
+            SafetyExplanation = 'Safe (Admin): Diagnostic snapshots for debugging a past driver hang. Windows does not read them again.'
+            Consequences      = 'None. A new report is written only if a driver hangs again.'
+            SafetyBadge       = 'SAFE'
+            Type              = 'DirectoryContents'
+            SafetyLevel       = 'Safe'
+            Recommended       = $true
+            RequiresAdmin     = $true
+        },
+        @{
+            Id                = 'Minidumps'
+            Group             = 'Windows & System'
+            Category          = 'Blue Screen Minidumps'
+            Icon              = '[DUMP]'
+            Path              = (Join-Path $sysRoot 'Minidump')
+            Description       = 'Small memory dumps from past blue-screen crashes'
+            WhatGetsDeleted   = 'Blue-screen minidump files (.dmp) in C:\Windows\Minidump.'
+            SafetyExplanation = 'Safe (Admin): Only useful to diagnose a past crash. Disk Cleanup removes them as "System error minidump files".'
+            Consequences      = 'None. If you are troubleshooting crashes right now, keep them until you are done.'
             SafetyBadge       = 'SAFE'
             Type              = 'DirectoryContents'
             SafetyLevel       = 'Safe'
@@ -1980,6 +2131,38 @@ function Get-CleanableTargets {
             Type              = 'DirectoryContents'
             SafetyLevel       = 'Safe'
             Recommended       = $true
+            RequiresAdmin     = $false
+        },
+        @{
+            Id                = 'UvCache'
+            Group             = 'Developer Caches'
+            Category          = 'Python uv Cache'
+            Icon              = '[UV]'
+            Path              = (Join-Path $localAppData 'uv\cache')
+            Description       = 'Packages and Python builds downloaded by the uv package manager'
+            WhatGetsDeleted   = 'Cached wheels, source archives and git checkouts in %LOCALAPPDATA%\uv\cache (what "uv cache clean" removes).'
+            SafetyExplanation = 'Optional: Download copies. Existing virtual environments keep working, because uv links or copies files into them. But tools started with uvx (for example MCP servers) run from this cache, so close them first or they can fail until restarted.'
+            Consequences      = 'The next uv install downloads packages again. Environments that share files with the cache by hard link keep them, so less space may be freed than the size shown; the result shows the real change.'
+            SafetyBadge       = 'OPTIONAL'
+            Type              = 'DirectoryContents'
+            SafetyLevel       = 'Optional'
+            Recommended       = $false
+            RequiresAdmin     = $false
+        },
+        @{
+            Id                = 'PlaywrightBrowsers'
+            Group             = 'Developer Caches'
+            Category          = 'Playwright Browsers'
+            Icon              = '[PW]'
+            Path              = (Join-Path $localAppData 'ms-playwright')
+            Description       = 'Browser builds downloaded by Playwright for automated testing'
+            WhatGetsDeleted   = 'Chromium, Firefox and WebKit test builds in %LOCALAPPDATA%\ms-playwright.'
+            SafetyExplanation = 'Optional: Only Playwright uses these. Your own browsers and their data are not here.'
+            Consequences      = 'Playwright tests fail until you run "npx playwright install" again (several hundred MB per browser).'
+            SafetyBadge       = 'OPTIONAL'
+            Type              = 'DirectoryContents'
+            SafetyLevel       = 'Optional'
+            Recommended       = $false
             RequiresAdmin     = $false
         },
         @{
@@ -2589,11 +2772,376 @@ function Invoke-ExecuteCategoryCleanup {
 }
 
 
+# --- Module: Move-InstalledApps.ps1 ---
+# Moves installed programs from the Windows drive to another internal drive without reinstalling them.
+# The folder is copied, verified, and replaced by a directory junction at the old path, so the registry, shortcuts,
+# uninstallers and updaters keep using the old path. Any failure before the old copy is deleted rolls everything back.
+
+function Get-AppMoveRoots {
+    [CmdletBinding()]
+    param()
+    $drive = if ($env:SystemDrive) { $env:SystemDrive.TrimEnd('\') } else { 'C:' }
+    $local = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData).TrimEnd('\')
+    return @(
+        $(if ($env:ProgramFiles) { $env:ProgramFiles.TrimEnd('\') } else { "$drive\Program Files" }),
+        $(if (${env:ProgramFiles(x86)}) { ${env:ProgramFiles(x86)}.TrimEnd('\') } else { "$drive\Program Files (x86)" }),
+        "$local\Programs"
+    ) | Select-Object -Unique
+}
+
+# A drive a program can live on: fixed, ready, NTFS, not the Windows drive, and physically inside the PC.
+# Windows reports most USB disks and mounted VHDs as "Fixed" too, so the disk's bus is checked; unknown means no.
+function Test-InternalMoveDrive {
+    param([System.IO.DriveInfo]$Drive)
+    $sys = if ($env:SystemDrive) { $env:SystemDrive.TrimEnd('\') + '\' } else { 'C:\' }
+    if (-not $Drive -or $Drive.DriveType -ne 'Fixed' -or -not $Drive.IsReady -or $Drive.DriveFormat -ne 'NTFS' -or $Drive.Name -ieq $sys) { return $false }
+    try { $bus = [string](Get-Partition -DriveLetter $Drive.Name[0] -ErrorAction Stop | Get-Disk -ErrorAction Stop | Select-Object -First 1).BusType }
+    catch { return $false }
+    return ($bus -and $bus -notmatch '^(USB|1394|SD|MMC|File Backed Virtual|Virtual|Unknown)$')
+}
+
+function Get-MoveTargetDrives {
+    [CmdletBinding()]
+    param()
+    return @([System.IO.DriveInfo]::GetDrives() | Where-Object { Test-InternalMoveDrive -Drive $_ } |
+        ForEach-Object { [PSCustomObject]@{ Root = $_.Name; Label = $_.VolumeLabel; FreeBytes = [long]$_.AvailableFreeSpace } })
+}
+
+# Without Windows' long-path support, files deeper than 259 characters cannot be checked or removed: refuse up front
+function Test-MovePathLength {
+    param([string]$Path, [int]$Extra, [bool]$LongPathsEnabled = ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -ErrorAction SilentlyContinue).LongPathsEnabled -eq 1))
+    if ($LongPathsEnabled) { return $true }
+    $longest = [int](([System.IO.Directory]::EnumerateFileSystemEntries($Path, '*', 'AllDirectories') | Measure-Object -Property Length -Maximum).Maximum)
+    return ($longest + $Extra -lt 260)
+}
+
+function Get-MovedAppsRecordPath {
+    return (Join-Path ([System.Environment]::GetFolderPath('LocalApplicationData')) 'Diskman\moved-apps.json')
+}
+
+function Get-MovedApps {
+    [CmdletBinding()]
+    param([string]$RecordPath = (Get-MovedAppsRecordPath))
+    if (-not (Test-Path -LiteralPath $RecordPath)) { return @() }
+    # Piping unrolls the array; PowerShell 5.1 turns '[]' into one empty item otherwise
+    try { return @(Get-Content -LiteralPath $RecordPath -Raw -ErrorAction Stop | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_.OriginalPath }) } catch { return @() }
+}
+
+function Save-MovedApps {
+    param($Records, [string]$RecordPath)
+    $dir = Split-Path -Parent $RecordPath
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    [System.IO.File]::WriteAllText($RecordPath, (ConvertTo-Json -InputObject @($Records) -Depth 3), (New-Object System.Text.UTF8Encoding($false)))
+}
+
+# Path of every Windows service and driver binary, read once per call site (Get-MovableApps checks many folders)
+function Get-ServiceBinaryPaths {
+    $paths = New-Object System.Collections.Generic.List[string]
+    foreach ($cls in 'Win32_Service', 'Win32_SystemDriver') {
+        try { foreach ($s in (Get-CimInstance -ClassName $cls -ErrorAction Stop)) { if ($s.PathName) { $paths.Add(([string]$s.PathName).Replace('"', '').ToLowerInvariant()) } } } catch {}
+    }
+    return $paths.ToArray()
+}
+
+# First junction or symlink inside a folder, or $null. Robocopy would not reproduce links, so such folders are not moved.
+function Find-ReparseInside {
+    param([string]$Path)
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($Path)
+    while ($stack.Count -gt 0) {
+        try {
+            foreach ($e in (New-Object System.IO.DirectoryInfo $stack.Pop()).EnumerateFileSystemInfos()) {
+                if ($e.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { return $e.FullName }
+                if ($e -is [System.IO.DirectoryInfo]) { $stack.Push($e.FullName) }
+            }
+        } catch { return $Path }   # unreadable: fail closed
+    }
+    return $null
+}
+
+function Test-AppMoveSource {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Path,
+        [string[]]$AllowedRoots = (Get-AppMoveRoots),
+        [string[]]$ServicePaths = $null
+    )
+    $no = { param($r) @{ Ok = $false; Reason = $r } }
+    if ([string]::IsNullOrWhiteSpace($Path)) { return & $no 'No folder given.' }
+    try { $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\') } catch { return & $no 'Invalid path.' }
+
+    $root = $AllowedRoots | Where-Object { $full.StartsWith($_.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+    if (-not $root) { return & $no 'Only programs in Program Files or AppData\Local\Programs can be moved.' }
+    $relative = $full.Substring($root.TrimEnd('\').Length + 1)
+    # Same keep-list as Diskman's advice. A local on purpose: the background worker gets functions, not script variables.
+    $keepList = '^(Windows|Microsoft|Common Files|WindowsApps|ModifiableWindowsApps|Internet Explorer|Reference Assemblies|MSBuild|dotnet|WindowsPowerShell|PowerShell|Uninstall Information|NVIDIA|Intel|AMD|Advanced Micro Devices|Realtek|Qualcomm|Synaptics|Dolby|Waves|MediaTek)'
+    if ($relative.Split('\')[0] -match $keepList) { return & $no 'Windows, Microsoft or driver software: keep it on the Windows drive.' }
+    if ($full -match '\\(steamapps|SteamLibrary|Epic Games|XboxGames|WindowsApps|GOG Games)(\\|$)') { return & $no 'Game library: move games from their launcher (Steam, Epic, Xbox).' }
+    if (-not (Test-Path -LiteralPath $full -PathType Container)) { return & $no 'Folder not found.' }
+    $rp = Test-ReparsePoint -Path $full
+    if ($rp.IsReparsePoint) { return & $no 'Already a link to another location (moved before).' }
+
+    if ($null -eq $ServicePaths) { $ServicePaths = Get-ServiceBinaryPaths }
+    $prefix = $full.ToLowerInvariant() + '\'
+    if (@($ServicePaths | Where-Object { $_.Contains($prefix) }).Count -gt 0) { return & $no 'Runs a Windows service or driver: moving it is not supported.' }
+
+    $link = Find-ReparseInside -Path $full
+    if ($link) { return & $no "Contains a linked folder ($link): moving it is not supported." }
+    return @{ Ok = $true; Reason = 'Ready to move'; FullPath = $full; Root = $root }
+}
+
+# Robocopy with Windows' own copy engine. Exit codes 0-7 are success; 8 and above mean files could not be copied.
+function Invoke-AppCopy {
+    param([string]$From, [string]$To, [bool]$Elevated)
+    $copyFlags = if ($Elevated) { '/COPY:DATS' } else { '/COPY:DAT' }   # ACLs need administrator; per-user apps inherit their folder's
+    $null = & robocopy.exe $From $To /E $copyFlags /DCOPY:DAT /R:1 /W:1 /NFL /NDL /NJH /NJS /NP 2>&1
+    return $LASTEXITCODE
+}
+
+# The moved-apps container gets the permissions of the place the app came from, never the other drive's defaults
+# (a D:\ root lets every signed-in user change files: an app from Program Files would become writable by non-admins)
+function Set-MirroredAccess {
+    param([string]$Container, [string]$From)
+    if (-not (Test-Path -LiteralPath $Container)) { New-Item -ItemType Directory -Path $Container -Force | Out-Null }
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetSecurityDescriptorSddlForm((Get-Acl -LiteralPath $From).GetSecurityDescriptorSddlForm('Access'), 'Access')
+    $sec.SetAccessRuleProtection($true, $true)
+    # Whoever owns a folder can rewrite its permissions later: as administrator, take ownership for Administrators,
+    # so a standard user who created this folder in advance cannot reopen it to non-admins
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($isAdmin) { $sec.SetOwner((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544')) }
+    # Only the sections changed above are written (the audit section would need a privilege)
+    (New-Object System.IO.DirectoryInfo $Container).SetAccessControl($sec)
+}
+
+# Program Files needs administrator rights to change; per-user installs (AppData\Local\Programs) do not
+function Test-NeedsAdminToMove {
+    param([string]$Path)
+    foreach ($pf in @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }) {
+        if ($Path.StartsWith($pf.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
+function Get-RunningFrom {
+    param([string]$Folder)
+    return @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($Folder.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase) } |
+        ForEach-Object { $_.ProcessName } | Select-Object -Unique)
+}
+
+function Invoke-AppMove {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$DriveRoot,
+        [string[]]$AllowedRoots = (Get-AppMoveRoots),
+        [string]$RecordPath = (Get-MovedAppsRecordPath),
+        [scriptblock]$OnLine = $null
+    )
+    $say = { param($t) if ($null -ne $OnLine) { & $OnLine $t } }
+    $fail = { param($m) & $say $m; return @{ Success = $false; Message = $m } }
+
+    $check = Test-AppMoveSource -Path $Path -AllowedRoots $AllowedRoots
+    if (-not $check.Ok) { return & $fail "Not moved: $($check.Reason)" }
+    $src = $check.FullPath
+    $name = Split-Path -Path $src -Leaf
+
+    $drive = [System.IO.DriveInfo]::GetDrives() | Where-Object { $_.Name -ieq ($DriveRoot.TrimEnd('\') + '\') } | Select-Object -First 1
+    if (-not (Test-InternalMoveDrive -Drive $drive)) {
+        return & $fail "Not moved: $DriveRoot is not an NTFS drive inside this PC (USB, network and virtual drives are not used, because the program would break when the drive is gone)."
+    }
+
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (-not $isAdmin -and (Test-NeedsAdminToMove -Path $src)) {
+        return & $fail "Not moved: programs in Program Files can only be moved as administrator. Use Restart as Administrator."
+    }
+
+    $running = Get-RunningFrom -Folder $src
+    if ($running.Count -gt 0) { return & $fail "Not moved: close $($running -join ', ') first, then try again." }
+
+    $size = Get-FolderSizeFast -Path $src
+    if ($drive.AvailableFreeSpace -lt [long]($size.RawBytes * 1.1) + 64MB) {
+        return & $fail "Not moved: $($drive.Name) has $(Format-Bytes $drive.AvailableFreeSpace) free, $name needs $(Format-Bytes $size.RawBytes) plus room to spare."
+    }
+
+    $relRoot = $check.Root.Substring($check.Root.IndexOf(':') + 2)                 # e.g. "Program Files"
+    $relApp = $src.Substring($src.IndexOf(':') + 2)                                 # e.g. "Program Files\VideoLAN\VLC"
+    $base = Join-Path $drive.RootDirectory.FullName 'Diskman Moved Apps'
+    $dest = Join-Path $base $relApp
+    if (Test-Path -LiteralPath $dest) { return & $fail "Not moved: $dest already exists. Remove or rename it first." }
+    if (-not (Test-MovePathLength -Path $src -Extra ($dest.Length - $src.Length))) {
+        return & $fail "Not moved: some files in $name have very long paths that would pass Windows' 260-character limit on $($drive.Name.TrimEnd('\'))."
+    }
+    # Every folder from the moved-apps root down must be a real folder: a planted link would send the program somewhere else
+    $walk = $drive.RootDirectory.FullName.TrimEnd('\')
+    foreach ($part in ('Diskman Moved Apps\' + $relApp).Split('\')) {
+        $walk = "$walk\$part"
+        if (-not (Test-Path -LiteralPath $walk)) { break }
+        if ((Test-ReparsePoint -Path $walk).IsReparsePoint) { return & $fail "Not moved: $walk is a link to another location. Remove it first." }
+    }
+
+    $moving = "$src.diskman-moving"
+    $copied = $false; $renamed = $false; $linked = $false
+    try {
+        Set-MirroredAccess -Container (Join-Path $base $relRoot) -From $check.Root
+        & $say "Copying $name ($(Format-Bytes $size.RawBytes), $($size.FileCount) files) to $dest..."
+        $code = Invoke-AppCopy -From $src -To $dest -Elevated $isAdmin
+        $copied = $true
+        if ($code -ge 8) { throw "the copy did not complete (robocopy exit code $code)." }
+
+        $after = Get-FolderSizeFast -Path $dest
+        if ($after.RawBytes -ne $size.RawBytes -or $after.FileCount -ne $size.FileCount) {
+            throw "the copy does not match ($($after.FileCount) of $($size.FileCount) files, $(Format-Bytes $after.RawBytes) of $(Format-Bytes $size.RawBytes))."
+        }
+        & $say "Copy verified: $($after.FileCount) files, $(Format-Bytes $after.RawBytes)."
+
+        # Renaming fails if any file inside is still open: the safest possible check that the app is closed
+        try { [System.IO.Directory]::Move($src, $moving); $renamed = $true }
+        catch { throw "a file in $name is in use. Close the program (and its tray icon) and try again." }
+
+        New-Item -ItemType Junction -Path $src -Value $dest -ErrorAction Stop | Out-Null
+        $linked = $true
+        if (-not (Test-ReparsePoint -Path $src).IsReparsePoint -or @(Get-ChildItem -LiteralPath $src -Force -ErrorAction Stop).Count -ne @(Get-ChildItem -LiteralPath $dest -Force).Count) {
+            throw "the link at $src does not lead to the copy."
+        }
+
+        $records = @(Get-MovedApps -RecordPath $RecordPath | Where-Object { $_.OriginalPath -ine $src })
+        $records += [PSCustomObject]@{ Name = $name; OriginalPath = $src; NewPath = $dest; Bytes = [long]$size.RawBytes; MovedAt = (Get-Date).ToString('s') }
+        Save-MovedApps -Records $records -RecordPath $RecordPath
+    } catch {
+        $why = $_.Exception.Message
+        & $say "Not moved: $why Undoing..."
+        $stuck = $false
+        if ($linked) { try { [System.IO.Directory]::Delete($src, $false) } catch {} }
+        if ($renamed) { try { [System.IO.Directory]::Move($moving, $src) } catch { $stuck = $true } }
+        if ($stuck) {
+            # Keep the copy: with the original folder renamed, it may be the only working one
+            $m = "Not moved: $why Undo was incomplete: rename the folder $moving back to $name by hand (in File Explorer). Nothing was deleted; a full copy is also at $dest."
+            & $say $m
+            return @{ Success = $false; Message = $m }
+        }
+        if ($copied -and (Test-Path -LiteralPath $dest)) { try { [System.IO.Directory]::Delete($dest, $true) } catch { & $say "The partial copy at $dest could not be fully removed; delete it to free that space." } }
+        return @{ Success = $false; Message = "Not moved: $why Nothing was changed." }
+    }
+
+    # The app now runs from the new drive; only the old copy is left to remove
+    try { [System.IO.Directory]::Delete($moving, $true) }
+    catch { & $say "Moved, but part of the old copy at $moving could not be deleted ($($_.Exception.Message)). The app works; delete that folder later to free the rest." }
+    $msg = "Moved $name to $dest. $(Format-Bytes $size.RawBytes) freed on the Windows drive. The old path still works, so shortcuts and updates are unaffected."
+    & $say $msg
+    return @{ Success = $true; Message = $msg; NewPath = $dest; Bytes = [long]$size.RawBytes }
+}
+
+function Invoke-AppMoveBack {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [string]$RecordPath = (Get-MovedAppsRecordPath),
+        [scriptblock]$OnLine = $null
+    )
+    $say = { param($t) if ($null -ne $OnLine) { & $OnLine $t } }
+    $fail = { param($m) & $say $m; return @{ Success = $false; Message = $m } }
+
+    $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $rec = Get-MovedApps -RecordPath $RecordPath | Where-Object { $_.OriginalPath -ieq $full } | Select-Object -First 1
+    if (-not $rec) { return & $fail "Not moved back: Diskman has no record of moving $full." }
+    if (-not (Test-ReparsePoint -Path $full).IsReparsePoint) {
+        return & $fail "Not moved back: $full is a normal folder again (the program may have been reinstalled). Nothing was changed; the copy at $($rec.NewPath) was kept."
+    }
+    if (-not (Test-Path -LiteralPath $rec.NewPath -PathType Container)) { return & $fail "Not moved back: the moved copy at $($rec.NewPath) is missing. Is that drive connected?" }
+
+    $running = Get-RunningFrom -Folder $rec.NewPath
+    if ($running.Count -gt 0) { return & $fail "Not moved back: close $($running -join ', ') first, then try again." }
+    $size = Get-FolderSizeFast -Path $rec.NewPath
+    $sys = New-Object System.IO.DriveInfo ($full.Substring(0, 3))
+    if ($sys.AvailableFreeSpace -lt [long]($size.RawBytes * 1.1) + 64MB) {
+        return & $fail "Not moved back: $($sys.Name) has $(Format-Bytes $sys.AvailableFreeSpace) free, $($rec.Name) needs $(Format-Bytes $size.RawBytes) plus room to spare."
+    }
+
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $back = "$full.diskman-returning"
+    $unlinked = $false
+    try {
+        & $say "Copying $($rec.Name) ($(Format-Bytes $size.RawBytes)) back to $full..."
+        $code = Invoke-AppCopy -From $rec.NewPath -To $back -Elevated $isAdmin
+        if ($code -ge 8) { throw "the copy did not complete (robocopy exit code $code)." }
+        $after = Get-FolderSizeFast -Path $back
+        if ($after.RawBytes -ne $size.RawBytes -or $after.FileCount -ne $size.FileCount) { throw "the copy does not match." }
+
+        [System.IO.Directory]::Delete($full, $false)   # removes only the link, never what it points to
+        $unlinked = $true
+        [System.IO.Directory]::Move($back, $full)
+    } catch {
+        $why = $_.Exception.Message
+        if ($unlinked -and -not (Test-Path -LiteralPath $full)) { try { New-Item -ItemType Junction -Path $full -Value $rec.NewPath -ErrorAction Stop | Out-Null } catch { & $say "IMPORTANT: recreate the link by hand: mklink /J `"$full`" `"$($rec.NewPath)`"" } }
+        if (Test-Path -LiteralPath $back) { try { [System.IO.Directory]::Delete($back, $true) } catch {} }
+        return & $fail "Not moved back: $why Nothing was changed; the program still runs from $($rec.NewPath)."
+    }
+
+    Save-MovedApps -Records @(Get-MovedApps -RecordPath $RecordPath | Where-Object { $_.OriginalPath -ine $full }) -RecordPath $RecordPath
+    try { [System.IO.Directory]::Delete($rec.NewPath, $true) }
+    catch { & $say "Moved back, but the copy at $($rec.NewPath) could not be fully deleted. Delete it later to free that space." }
+    $msg = "Moved $($rec.Name) back to $full."
+    & $say $msg
+    return @{ Success = $true; Message = $msg }
+}
+
+# Installed programs (from Windows' list of installed apps) with whether each can be moved, plus everything moved before
+function Get-MovableApps {
+    [CmdletBinding()]
+    param([string]$RecordPath = (Get-MovedAppsRecordPath))
+
+    $roots = Get-AppMoveRoots
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $moved = @(Get-MovedApps -RecordPath $RecordPath)
+    $services = Get-ServiceBinaryPaths
+
+    $entries = @(Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName -and $_.InstallLocation -and -not $_.SystemComponent -and -not $_.ParentKeyName } |
+        ForEach-Object {
+            $loc = ([string]$_.InstallLocation).Trim().Trim('"').TrimEnd('\')
+            try { $loc = [System.IO.Path]::GetFullPath($loc).TrimEnd('\') } catch { $loc = $null }
+            if ($loc -and ($roots | Where-Object { $loc.StartsWith($_ + '\', [System.StringComparison]::OrdinalIgnoreCase) })) { [PSCustomObject]@{ Name = [string]$_.DisplayName; Path = $loc } }
+        })
+
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($group in ($entries | Group-Object -Property { $_.Path.ToLowerInvariant() })) {
+        $path = $group.Group[0].Path
+        $names = @($group.Group | ForEach-Object { $_.Name } | Select-Object -Unique)
+        $rec = $moved | Where-Object { $_.OriginalPath -ieq $path } | Select-Object -First 1
+        if ($rec) { continue }   # listed from the records below
+        if (-not (Test-Path -LiteralPath $path -PathType Container)) { continue }
+        $status = $null
+        if ($names.Count -gt 1) { $status = "Shared by several programs ($($names -join ', ')): not moved." }
+        elseif (@($entries | Where-Object { $_.Path.StartsWith($path + '\', [System.StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) { $status = 'Contains other programs: not moved.' }
+        else {
+            $check = Test-AppMoveSource -Path $path -AllowedRoots $roots -ServicePaths $services
+            if (-not $check.Ok) { $status = $check.Reason }
+        }
+        $needsAdmin = -not $isAdmin -and (Test-NeedsAdminToMove -Path $path)
+        $bytes = [long](Get-FolderSizeFast -Path $path).RawBytes
+        $rows.Add([PSCustomObject]@{
+            Name = $names[0]; Path = $path; Bytes = $bytes; DisplaySize = Format-Bytes $bytes
+            CanMove = (-not $status); NeedsAdmin = [bool]$needsAdmin; IsMoved = $false; NewPath = $null
+            Status = $(if ($status) { $status } elseif ($needsAdmin) { 'Can move as administrator' } else { 'Can move' })
+        })
+    }
+    foreach ($rec in $moved) {
+        $ok = (Test-ReparsePoint -Path $rec.OriginalPath).IsReparsePoint
+        $rows.Add([PSCustomObject]@{
+            Name = $rec.Name; Path = $rec.OriginalPath; Bytes = [long]$rec.Bytes; DisplaySize = Format-Bytes ([long]$rec.Bytes)
+            CanMove = $false; NeedsAdmin = (-not $isAdmin -and (Test-NeedsAdminToMove -Path $rec.OriginalPath)); IsMoved = $true; NewPath = $rec.NewPath
+            Status = $(if ($ok) { "Moved to $($rec.NewPath.Substring(0, 2))" } else { 'Moved, but the link at the old path is gone (reinstalled?)' })
+        })
+    }
+    return @($rows | Sort-Object -Property @{ Expression = { $_.IsMoved }; Descending = $true }, @{ Expression = { $_.CanMove }; Descending = $true }, @{ Expression = { $_.Bytes }; Descending = $true })
+}
+
+
 # --- Module: Scan-DriveTree.ps1 ---
 # One-pass directory size tree for the Overview and Space Explorer, plus the accounting that makes every byte of "used" visible.
 # Compiled C# because a PowerShell loop over a million files is minutes slower. Loaded once per process.
-if (-not ('Diskman.TreeScan' -as [type])) {
-    Add-Type -TypeDefinition @'
+Add-DiskmanType -TypeName 'Diskman.TreeScan' -Source @'
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -2670,7 +3218,6 @@ namespace Diskman {
     }
 }
 '@
-}
 
 # Spinning disks lose time to parallel seeks; SSD/NVMe benefit from many threads. Unknown stays in the middle.
 function Get-ScanParallelism {
@@ -2740,6 +3287,9 @@ function Get-SpaceCategory {
     $prefixes = New-Object System.Collections.Generic.List[object]
     $add = { param($p, $c) if ($p) { $prefixes.Add(@($p.TrimEnd('\'), $c)) } }
     foreach ($f in 'Documents', 'Desktop', 'Downloads', 'Pictures', 'Videos', 'Music') { & $add "$profile\$f" 'Your files' }
+    # Known folders redirected elsewhere (OneDrive folder backup) and the OneDrive roots themselves are the user's files too
+    foreach ($f in 'MyDocuments', 'Desktop', 'MyPictures', 'MyVideos', 'MyMusic') { & $add ([System.Environment]::GetFolderPath($f)) 'Your files' }
+    foreach ($od in @($env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial)) { & $add $od 'Your files' }
     foreach ($p in $pf, $pf86, $pd, "$local\Programs", "$local\Packages", $roaming, $local) { & $add $p 'Apps and games' }
     foreach ($f in 'Docker', 'Arduino15', 'Android', 'Python') { & $add "$local\$f" 'Developer tools' }
     foreach ($f in 'npm', 'Code', 'Cursor', 'JetBrains', 'uv') { & $add "$roaming\$f" 'Developer tools' }
@@ -2818,7 +3368,7 @@ $embeddedXaml = @'
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Diskman - drive space cleaner" 
         Height="800" Width="1140" 
-        MinHeight="700" MinWidth="950"
+        MinHeight="640" MinWidth="900"
         WindowStartupLocation="CenterScreen"
         Background="#141416"
         Foreground="#EDEDED"
@@ -3285,7 +3835,7 @@ $embeddedXaml = @'
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
-            <RowDefinition Height="96"/>
+            <RowDefinition x:Name="RowLog" Height="96"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
@@ -3310,7 +3860,7 @@ $embeddedXaml = @'
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                     <Button x:Name="BtnRestartAdmin" Content="Restart as Administrator" Margin="0,0,8,0" ToolTip="Needed to measure and clean system areas such as shadow copies and the component store"/>
-                    <Button x:Name="BtnTopQuickScan" Content="Rescan" Style="{StaticResource PrimaryActionBtn}" ToolTip="Scan the whole drive again"/>
+                    <Button x:Name="BtnTopQuickScan" Content="Rescan" Style="{StaticResource PrimaryActionBtn}" ToolTip="Scan the whole drive again (F5)"/>
                 </StackPanel>
             </Grid>
 
@@ -3525,7 +4075,7 @@ $embeddedXaml = @'
                     </DataGrid>
 
                     <!-- Category Safety & Deletion Details Card (Fixed Height = Zero Layout Shift) -->
-                    <Border Grid.Row="2" Height="116" Background="{StaticResource CardSurface}" BorderBrush="{StaticResource BorderDark}" BorderThickness="1" CornerRadius="6" Margin="0,10,0,0" Padding="12,10">
+                    <Border x:Name="BorderCategoryDetails" Grid.Row="2" Height="116" Background="{StaticResource CardSurface}" BorderBrush="{StaticResource BorderDark}" BorderThickness="1" CornerRadius="6" Margin="0,10,0,0" Padding="12,10">
                         <Grid>
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto"/>
@@ -3727,6 +4277,59 @@ $embeddedXaml = @'
             </TabItem>
 
             <!-- TAB 2: DETAILED FILE INSPECTOR (C: JUNK FILES) -->
+            <!-- MOVE APPS: copy a program to another internal drive and leave a link at the old path -->
+            <TabItem x:Name="TabMoveApps" Header="Move Apps">
+                <Grid Margin="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <Grid Grid.Row="0" Margin="0,0,0,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="Move to" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center"/>
+                            <ComboBox x:Name="CmbMoveTarget" AutomationProperties.Name="Drive to move programs to" Width="260" Height="28" Margin="8,0,0,0"/>
+                        </StackPanel>
+                        <Button x:Name="BtnMoveRefresh" Grid.Column="2" Content="Refresh list" ToolTip="Read the installed programs again"/>
+                    </Grid>
+
+                    <TextBlock Grid.Row="1" x:Name="TxtMoveIntro" Margin="0,0,0,10" FontSize="11" Foreground="{StaticResource TextSecondary}" TextWrapping="Wrap"
+                               Text="Diskman copies the program to the other drive, checks every file, then leaves a link at the old location, so shortcuts, settings and updates keep working. Close the program before moving it. Move back undoes it."/>
+
+                    <Grid Grid.Row="2">
+                        <DataGrid x:Name="GridMoveApps" AutomationProperties.Name="Installed programs" AutoGenerateColumns="False" IsReadOnly="True">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Header="Program" Binding="{Binding Name}" Width="230" FontWeight="SemiBold"/>
+                                <DataGridTextColumn Header="Size" Binding="{Binding DisplaySize}" SortMemberPath="Bytes" Width="90" FontWeight="Bold" Foreground="{StaticResource AccentCyan}"/>
+                                <DataGridTextColumn Header="Location" Binding="{Binding Path}" Width="*"><DataGridTextColumn.ElementStyle><Style TargetType="TextBlock"><Setter Property="ToolTip" Value="{Binding Path}"/><Setter Property="TextTrimming" Value="CharacterEllipsis"/></Style></DataGridTextColumn.ElementStyle></DataGridTextColumn>
+                                <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="250"><DataGridTextColumn.ElementStyle><Style TargetType="TextBlock"><Setter Property="Foreground" Value="{Binding StatusBrush}"/><Setter Property="ToolTip" Value="{Binding Status}"/><Setter Property="TextTrimming" Value="CharacterEllipsis"/></Style></DataGridTextColumn.ElementStyle></DataGridTextColumn>
+                            </DataGrid.Columns>
+                        </DataGrid>
+                        <TextBlock x:Name="TxtEmptyMoveApps" Text="Open this tab to list the programs installed on the Windows drive." Foreground="{StaticResource TextSecondary}" FontSize="13" TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="480" IsHitTestVisible="False"/>
+                    </Grid>
+
+                    <Grid Grid.Row="3" Margin="0,10,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock x:Name="TxtMoveSelected" Grid.Column="0" Text="Select a program to see what moving it does." Foreground="{StaticResource TextBody}" FontSize="11" TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="32" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                        <Button x:Name="BtnMoveOpen" Grid.Column="1" Content="Open folder" Margin="0,0,8,0" IsEnabled="False"/>
+                        <Button x:Name="BtnMoveBack" Grid.Column="2" Content="Move back" Margin="0,0,8,0" IsEnabled="False"/>
+                        <Button x:Name="BtnMoveApp" Grid.Column="3" Content="Move" Style="{StaticResource PrimaryActionBtn}" IsEnabled="False"/>
+                    </Grid>
+                </Grid>
+            </TabItem>
+
             <TabItem x:Name="TabInspector" Header="File Inspector">
                 <Grid Margin="12">
                     <Grid.RowDefinitions>
@@ -3810,6 +4413,7 @@ $embeddedXaml = @'
 
 '@
 
+if (-not (Assert-DiskmanRuntime)) { return }
 [xml]$xaml = $embeddedXaml
 $reader = New-Object System.Xml.XmlNodeReader $xaml
 $window = [System.Windows.Markup.XamlReader]::Load($reader)
@@ -3953,6 +4557,17 @@ $btnRevealLargeFile        = Find-Control "BtnRevealInExplorer"
 $btnTrashLargeFile         = Find-Control "BtnSendToTrash"
 $btnPermDeleteLargeFile    = Find-Control "BtnPermanentDelete"
 
+# Move Apps
+$tabMoveApps               = Find-Control "TabMoveApps"
+$cmbMoveTarget             = Find-Control "CmbMoveTarget"
+$btnMoveRefresh            = Find-Control "BtnMoveRefresh"
+$gridMoveApps              = Find-Control "GridMoveApps"
+$txtEmptyMoveApps          = Find-Control "TxtEmptyMoveApps"
+$txtMoveSelected           = Find-Control "TxtMoveSelected"
+$btnMoveOpen               = Find-Control "BtnMoveOpen"
+$btnMoveBack               = Find-Control "BtnMoveBack"
+$btnMoveApp                = Find-Control "BtnMoveApp"
+
 # Internal State
 $global:ScannedCleanupItems = [System.Collections.ArrayList]@()
 $global:CurrentFilterGroup  = "All"
@@ -4003,10 +4618,13 @@ function Format-Count { param([long]$N) return $N.ToString('N0') }
 
 # Functions copied into the worker by definition, so this works uncompiled and in the single-file release
 $workerFunctions = @(
-    'Format-Bytes', 'Test-IsSubpathOrEqual', 'Test-ReparsePoint', 'Test-WindowsServicingActive', 'Test-PathSafety',
+    'Format-Bytes', 'Test-IsSubpathOrEqual', 'Test-ReparsePoint', 'Get-CloudSyncRoots', 'Test-WindowsServicingActive', 'Test-PathSafety',
     'Get-FolderSizeFast', 'Get-CleanableTargets', 'Scan-SmartCleanupItems', 'Get-CleanableCategoryFiles',
     'Invoke-ExecuteCleanup', 'Invoke-ExecuteCategoryCleanup', 'Find-LargeFiles', 'Scan-DriveTree',
-    'Get-AllowedCommands', 'Invoke-AllowedCommand', 'Invoke-VhdCompact', 'Get-CompactableDisks', 'New-DiskpartCompactScript', 'New-DiskpartDetachScript',
+    'Get-AllowedCommands', 'Invoke-AllowedCommand', 'Invoke-VhdCompact', 'Get-CompactableDisks', 'New-DiskpartCompactScript', 'New-DiskpartDetachScript', 'New-LockedScriptFile',
+    'Get-AppMoveRoots', 'Get-MoveTargetDrives', 'Get-MovedAppsRecordPath', 'Get-MovedApps', 'Save-MovedApps', 'Get-ServiceBinaryPaths',
+    'Find-ReparseInside', 'Test-AppMoveSource', 'Invoke-AppCopy', 'Set-MirroredAccess', 'Test-NeedsAdminToMove', 'Get-RunningFrom',
+    'Invoke-AppMove', 'Invoke-AppMoveBack', 'Get-MovableApps', 'Test-InternalMoveDrive', 'Test-MovePathLength',
     'Get-ScanParallelism', 'Find-TreeNode', 'Find-AppCaches', 'Test-AppCacheExcluded', 'Get-AppCacheKind', 'Get-AppCacheGroupKey', 'Get-SpaceCategory'
 )
 
@@ -4014,7 +4632,7 @@ $workerFunctions = @(
 $actionControls = @(
     $btnSelectRec, $btnSelectAll, $btnClearSel, $btnScanClean, $btnRunCleanup, $btnCleanSingleCategory,
     $btnRefreshInspectFiles, $btnDeleteSingleInspectFile, $btnPurgeAllInspect,
-    $btnHuntScan, $btnTrashLargeFile, $btnPermDeleteLargeFile, $btnFreeSafely
+    $btnHuntScan, $btnTrashLargeFile, $btnPermDeleteLargeFile, $btnFreeSafely, $btnMoveRefresh
 )
 
 function Update-BusyState {
@@ -4026,6 +4644,7 @@ function Update-BusyState {
     $panelScan.Visibility = if ($scanBusy) { 'Visible' } else { 'Collapsed' }
     Show-OverviewSelection
     Show-SpaceSelection
+    Show-MoveSelection
     if (-not $actionBusy) { Update-FreeSafely }
 }
 
@@ -4033,6 +4652,11 @@ function Stop-BackgroundJob {
     param([string]$Slot)
     $job = $global:Jobs[$Slot]
     if (-not $job) { return }
+    # Moving a program renames its folder and creates a link: stopping between those steps would break the program
+    if ($job.Context['NoCancel']) {
+        Log-Console "$($job.Status) cannot be stopped safely. It will finish, or undo itself if something fails." "WARN"
+        return
+    }
     $job.Context['Cancelled'] = $true
     if ($Slot -eq 'scan') {
         # The walker checks this flag and returns the partial tree normally
@@ -4081,6 +4705,8 @@ $jobTimer.add_Tick({
             & $job.OnDone $output $job.Context
         }
     }
+    # Move Apps opened while another action ran (such as the startup scan): load it now that the slot is free
+    if (-not $global:Jobs.action -and -not $global:MoveAppsLoaded -and $mainTabControl.SelectedItem -eq $tabMoveApps) { Start-MoveAppsLoad }
     if (-not $global:Jobs.action -and -not $global:Jobs.scan) { $jobTimer.Stop() }
 })
 
@@ -5104,6 +5730,124 @@ $btnPermDeleteLargeFile.add_Click({
     }
 })
 
+# Move Apps
+$global:MoveAppsLoaded = $false
+$moveBrushes = @{
+    Moved = $brushConverter.ConvertFromString('#2EC4B6'); Ready = $brushConverter.ConvertFromString('#EDEDED')
+    Admin = $brushConverter.ConvertFromString('#FFB703'); No = $brushConverter.ConvertFromString('#A1A1AA')
+}
+
+function Update-MoveTargets {
+    $keep = if ($cmbMoveTarget.SelectedItem) { $cmbMoveTarget.SelectedItem.Root } else { $null }
+    $cmbMoveTarget.Items.Clear()
+    foreach ($d in (Get-MoveTargetDrives | Sort-Object FreeBytes -Descending)) {
+        $label = if ($d.Label) { "$($d.Root.TrimEnd('\')) $($d.Label)" } else { $d.Root.TrimEnd('\') }
+        $item = New-Object System.Windows.Controls.ComboBoxItem
+        $item.Content = "$label  ($(Format-Bytes $d.FreeBytes) free)"
+        $item.Tag = $d.Root
+        $cmbMoveTarget.Items.Add($item) | Out-Null
+        if ($d.Root -eq $keep -or $null -eq $cmbMoveTarget.SelectedItem) { $cmbMoveTarget.SelectedItem = $item }
+    }
+    $cmbMoveTarget.IsEnabled = $cmbMoveTarget.Items.Count -gt 0
+}
+
+function Start-MoveAppsLoad {
+    if ($global:Jobs.action) { Log-Console "Wait for `"$($global:Jobs.action.Status)`" to finish, then refresh the list." "WARN"; return }
+    $global:MoveAppsLoaded = $true   # attempted: a failed load is retried with Refresh list, never in a loop
+    Update-MoveTargets
+    $txtEmptyMoveApps.Text = 'Reading the installed programs...'
+    Set-Empty $txtEmptyMoveApps @()
+    Start-BackgroundJob -Status 'Reading installed programs' -Work { Get-MovableApps } -OnDone {
+        param($out)
+        $rows = @($out | Where-Object { $_ -and $_.Path })
+        foreach ($r in $rows) {
+            $key = if ($r.IsMoved) { 'Moved' } elseif ($r.CanMove -and $r.NeedsAdmin) { 'Admin' } elseif ($r.CanMove) { 'Ready' } else { 'No' }
+            $r | Add-Member -NotePropertyName StatusBrush -NotePropertyValue $moveBrushes[$key] -Force
+        }
+        $gridMoveApps.ItemsSource = $rows
+        Set-Empty $txtEmptyMoveApps $rows
+        if ($rows.Count -eq 0) { $txtEmptyMoveApps.Text = "No programs were found in Program Files or AppData\Local\Programs on the $driveLetter drive." }
+        if ($cmbMoveTarget.Items.Count -eq 0) {
+            $txtMoveSelected.Text = "There is no second internal drive to move programs to. Programs can only move to a fixed NTFS drive inside this PC, never a USB or network drive (the program would break when it is unplugged)."
+        }
+        $n = @($rows | Where-Object CanMove).Count
+        Log-Console "Found $($rows.Count) programs on the $driveLetter drive; $n can be moved." "SUCCESS"
+        Show-MoveSelection
+    }
+}
+
+function Show-MoveSelection {
+    $sel = $gridMoveApps.SelectedItem
+    $busy = [bool]$global:Jobs.action
+    $btnMoveOpen.IsEnabled = [bool]$sel
+    $btnMoveBack.IsEnabled = $sel -and $sel.IsMoved -and -not $busy
+    $target = $cmbMoveTarget.SelectedItem
+    $btnMoveApp.Content = if ($target) { "Move to $($target.Tag.TrimEnd('\'))" } else { 'Move' }
+    $btnMoveApp.IsEnabled = $sel -and $sel.CanMove -and $target -and -not $busy
+    if ($sel -and $sel.CanMove -and $sel.NeedsAdmin -and -not $isAdmin) { $btnMoveApp.Content = 'Restart as Administrator to move' }
+    if (-not $sel) {
+        if ($cmbMoveTarget.Items.Count -gt 0) { $txtMoveSelected.Text = 'Select a program to see what moving it does.' }
+        return
+    }
+    $txtMoveSelected.Text = if ($sel.IsMoved) { "$($sel.Name) ($($sel.DisplaySize)) runs from $($sel.NewPath). Move back returns it to $($sel.Path)." }
+        elseif ($sel.CanMove -and $target) { "$($sel.Name) ($($sel.DisplaySize)) will move to $($target.Tag.TrimEnd('\')) and free $($sel.DisplaySize) on $driveLetter. It keeps working from its usual location." }
+        else { "$($sel.Name): $($sel.Status)" }
+}
+
+$mainTabControl.add_SelectionChanged({
+    param($sender, $e)
+    # SelectionChanged bubbles up from every grid and list inside the tabs; react only to the tab strip itself
+    if ($e.OriginalSource -ne $mainTabControl) { return }
+    if ($mainTabControl.SelectedItem -ne $tabMoveApps -or $global:MoveAppsLoaded) { return }
+    if ($global:Jobs.action) {
+        $txtEmptyMoveApps.Text = "Waiting for `"$($global:Jobs.action.Status)`" to finish, then the installed programs will be listed."
+        Set-Empty $txtEmptyMoveApps @()
+    } else { Start-MoveAppsLoad }
+})
+$btnMoveRefresh.add_Click({ Start-MoveAppsLoad })
+$gridMoveApps.add_SelectionChanged({ Show-MoveSelection })
+$cmbMoveTarget.add_SelectionChanged({ Show-MoveSelection })
+$btnMoveOpen.add_Click({
+    $sel = $gridMoveApps.SelectedItem
+    if ($sel) { $p = if ($sel.IsMoved -and (Test-Path -LiteralPath $sel.NewPath)) { $sel.NewPath } else { $sel.Path }; Start-Process explorer.exe -ArgumentList "`"$p`"" }
+})
+$btnMoveApp.add_Click({
+    $sel = $gridMoveApps.SelectedItem; $target = $cmbMoveTarget.SelectedItem
+    if (-not $sel -or -not $sel.CanMove -or -not $target) { return }
+    if ($sel.NeedsAdmin -and -not $isAdmin) { Restart-AsAdministrator; return }
+    $drive = $target.Tag.TrimEnd('\')
+    $msg = "Move $($sel.Name) to the $drive drive?`n`nFrom: $($sel.Path)`nTo:     $($drive)\Diskman Moved Apps\...`nSize:  $($sel.DisplaySize)`n`n" +
+           "Close $($sel.Name) first. Diskman copies it, checks every file, then removes it from $driveLetter and leaves a link, so shortcuts, settings and updates keep working.`n`n" +
+           "Keep the $drive drive in this PC: the program will not start without it. You can move it back from this tab at any time."
+    if (-not (Confirm-Action $msg "Move $($sel.Name)" 'Question')) { return }
+    Start-BackgroundJob -Status "Moving $($sel.Name) to $drive" -Context @{ NoCancel = $true } `
+        -Vars @{ P = $sel.Path; D = $target.Tag } `
+        -Work { Invoke-AppMove -Path $P -DriveRoot $D -OnLine { param($t) $LogQueue.Enqueue(@($t, 'INFO')) } } `
+        -OnDone {
+            param($out)
+            $r = @($out | Where-Object { $_ -is [hashtable] }) | Select-Object -Last 1
+            if ($r -and $r.Success) { Log-Console $r.Message 'SUCCESS' }
+            else { $m = if ($r) { $r.Message } else { 'The move did not report a result. Check the log above.' }; Log-Console $m 'ERROR'; Show-Info $m 'Diskman' 'Warning' }
+            Start-MoveAppsLoad
+        }
+})
+$btnMoveBack.add_Click({
+    $sel = $gridMoveApps.SelectedItem
+    if (-not $sel -or -not $sel.IsMoved) { return }
+    if ($sel.NeedsAdmin -and -not $isAdmin) { Restart-AsAdministrator; return }
+    if (-not (Confirm-Action "Move $($sel.Name) back to $($sel.Path)?`n`nThis needs $($sel.DisplaySize) free on $driveLetter. Close $($sel.Name) first." "Move back $($sel.Name)" 'Question')) { return }
+    Start-BackgroundJob -Status "Moving $($sel.Name) back to $driveLetter" -Context @{ NoCancel = $true } `
+        -Vars @{ P = $sel.Path } `
+        -Work { Invoke-AppMoveBack -Path $P -OnLine { param($t) $LogQueue.Enqueue(@($t, 'INFO')) } } `
+        -OnDone {
+            param($out)
+            $r = @($out | Where-Object { $_ -is [hashtable] }) | Select-Object -Last 1
+            if ($r -and $r.Success) { Log-Console $r.Message 'SUCCESS' }
+            else { $m = if ($r) { $r.Message } else { 'Move back did not report a result. Check the log above.' }; Log-Console $m 'ERROR'; Show-Info $m 'Diskman' 'Warning' }
+            Start-MoveAppsLoad
+        }
+})
+
 # Overview and Space Explorer
 $gridTopFolders.add_SelectionChanged({ Show-OverviewSelection })
 $btnOverviewOpen.add_Click({ Open-RowInExplorer $gridTopFolders.SelectedItem })
@@ -5163,12 +5907,46 @@ $window.add_ContentRendered({
     }
 })
 
+# An unexpected error in a click handler must not close the window mid-operation: log it (screen + audit file) and carry on
+$window.Dispatcher.add_UnhandledException({
+    param($sender, $e)
+    Log-Console "Unexpected error: $($e.Exception.Message). Diskman kept running; please report this with the audit log." "ERROR"
+    $e.Handled = $true
+})
+
+# F5 rescans, as everywhere else in Windows
+$window.add_PreviewKeyDown({
+    param($sender, $e)
+    if ($e.Key -eq 'F5' -and $btnTopQuickScan.IsEnabled) { Start-FullRescan; $e.Handled = $true }
+})
+
 # Do not let the window close in the middle of a delete without asking
 $window.add_Closing({
     param($sender, $e)
+    if ($global:Jobs.action -and $global:Jobs.action.Context['NoCancel']) {
+        Show-Info "$($global:Jobs.action.Status) is still running. Closing now could leave the program unusable, so please wait until it finishes."
+        $e.Cancel = $true
+        return
+    }
     if ($global:Jobs.action -or $global:Jobs.scan) {
         if (-not (Confirm-Action "An operation is still running. Closing now stops it part-way.`n`nClose anyway?" "Diskman")) { $e.Cancel = $true }
     }
+})
+
+# Fit small screens (1366x768, or 1920x1080 at 150% scaling leaves ~1280x690): never open larger than the usable area
+$workArea = [System.Windows.SystemParameters]::WorkArea
+$window.MinWidth  = [math]::Min($window.MinWidth, $workArea.Width)
+$window.MinHeight = [math]::Min($window.MinHeight, $workArea.Height)
+$window.Width     = [math]::Min($window.Width, $workArea.Width)
+$window.Height    = [math]::Min($window.Height, $workArea.Height)
+# On short windows the log gives up height so the lists and their action buttons stay visible; on normal ones the
+# Cleaner's explanation cards (what is deleted, why it is safe, what happens next) get room for several lines
+$rowLog = Find-Control "RowLog"
+$borderCategoryDetails = Find-Control "BorderCategoryDetails"
+$window.add_SizeChanged({
+    $short = $window.ActualHeight -lt 760
+    $rowLog.Height = New-Object System.Windows.GridLength ($(if ($short) { 64 } else { 96 }))
+    $borderCategoryDetails.Height = if ($short) { 116 } else { 168 }
 })
 
 # Show Window

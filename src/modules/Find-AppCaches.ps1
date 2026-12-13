@@ -31,6 +31,11 @@ function Get-AppCacheKind {
             if ((& $has 'Cache_Data\index') -or ((& $has 'index') -and (& $has 'data_0'))) { return @{ Safety = 'Safe'; Kind = 'web cache' } }
             return $null
         }
+        '^cache2$' {
+            # Firefox / Thunderbird HTTP cache (Profiles\<name>\cache2\entries)
+            if (& $has 'entries') { return @{ Safety = 'Safe'; Kind = 'web cache' } }
+            return $null
+        }
         '^(GPUCache|GrShaderCache|DawnCache|DawnGraphiteCache|DawnWebGPUCache)$' {
             if ((& $has 'index') -or (& $has 'data_0')) { return @{ Safety = 'Safe'; Kind = 'GPU/shader cache' } }
             return $null

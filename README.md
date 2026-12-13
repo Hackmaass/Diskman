@@ -24,7 +24,7 @@ Diskman scans drive `C:\` once, accounts for every byte of used space, and tells
 
 <table>
 <tr>
-<td align="center" width="25%"><b>36</b><br><sub>cleanup targets</sub></td>
+<td align="center" width="25%"><b>43</b><br><sub>cleanup targets</sub></td>
 <td align="center" width="25%"><b>0</b><br><sub>external dependencies</sub></td>
 <td align="center" width="25%"><b>1 file</b><br><sub>standalone release script</sub></td>
 <td align="center" width="25%"><b>Fail-closed</b><br><sub>safety engine</sub></td>
@@ -108,7 +108,7 @@ powershell -STA -ExecutionPolicy Bypass -File .\src\app.ps1
 
 One background pass over the whole drive builds a size tree. The Overview answers "why is my drive full": a verdict, a bar showing where the space went, the biggest folders with advice for each, and ranked actions with a one-click **Free space safely** (Safe items only, one confirmation). Space Explorer lets you drill through the same tree with a breadcrumb. Space that only an administrator can see (shadow copies, protected areas) is shown as its own labelled row, never hidden. Advice comes from a rules table: `Clean`, `Command` (fixed allow-list such as `docker system prune`), `Uninstall`, `Review`, or `System`. Unknown folders are never offered for deletion.
 
-**Detected app caches.** After each scan Diskman also finds the cache folders of the apps installed for you: every browser profile, Electron apps and VS Code-family editors. It recognises them by what is *inside* a folder (for example `Cache_Data\index` for a Chromium cache, `User\settings.json` next to `CachedData` for an editor), never by name alone, so an unrelated folder called `Cache` stays out. They appear in the Cleaner as `<App> caches (detected)`, grouped per app. Claude's app data and Microsoft Store packages are never offered.
+**Detected app caches.** After each scan Diskman also finds the cache folders of the apps installed for you: every Chromium browser profile, Firefox and Thunderbird profiles, Electron apps and VS Code-family editors. It recognises them by what is *inside* a folder (for example `Cache_Data\index` for a Chromium cache, `User\settings.json` next to `CachedData` for an editor), never by name alone, so an unrelated folder called `Cache` stays out. They appear in the Cleaner as `<App> caches (detected)`, grouped per app. Claude's app data and Microsoft Store packages are never offered.
 
 **Docker and WSL disks.** Docker Desktop and WSL keep data in `.vhdx` files that grow but never shrink. Diskman lists the registered ones and, as administrator with Docker Desktop and WSL stopped, can compact them to give back space that was already freed inside. Disks are found only through Docker's own paths and WSL's registration, so other apps' virtual machine disks are never touched. `docker system prune` is offered when the Docker engine is running.
 
@@ -121,7 +121,7 @@ One background pass over the whole drive builds a size tree. The Overview answer
 
 ### 🧹 Storage Cleaner
 
-Scans 36 storage categories across the operating system, developer tools, game launchers, and desktop applications. Shows file counts, disk usage, and a safety tier for each target. A three-pane inspection panel explains what will be removed, why it is safe, and what to expect afterwards.
+Scans 43 storage categories across the operating system, developer tools, game launchers, and desktop applications. Shows file counts, disk usage, and a safety tier for each target. A three-pane inspection panel explains what will be removed, why it is safe, and what to expect afterwards.
 
 </td>
 </tr>
@@ -152,6 +152,15 @@ Every scan, deletion and command is also appended to `%LOCALAPPDATA%\Diskman\log
 </tr>
 </table>
 
+### 🚚 Move Apps
+
+Moves installed programs off the Windows drive to another drive inside the PC, without reinstalling. Diskman copies the program folder to `<drive>:\Diskman Moved Apps\...`, checks every file and byte, then replaces the old folder with a directory junction. Windows follows the junction, so shortcuts, settings, updates and the uninstaller keep using the old path. **Move back** reverses it at any time, also after Diskman restarts (moves are recorded in `%LOCALAPPDATA%\Diskman\moved-apps.json`).
+
+- Only programs in `Program Files`, `Program Files (x86)` and `AppData\Local\Programs` are offered; Program Files needs administrator.
+- Never offered: Windows, Microsoft and driver software (NVIDIA, Intel, AMD, Realtek...), Store apps and game libraries (move those from Settings or the game launcher), programs that run a Windows service, folders shared by several programs, and folders that contain links.
+- Target drives must be fixed, internal NTFS drives. USB and network drives are never offered, because the program would break when the drive is unplugged. Keep the target drive in the PC.
+- Close the program first. If any file is still in use, or the copy does not match, nothing changes: the copy is deleted and the program stays where it was.
+
 ---
 
 ## Cleanable Categories
@@ -165,7 +174,7 @@ Every target is assigned one of three safety tiers:
 | 🔴 **Advanced** | — | OS servicing caches. Purged only after verifying that Windows Update and CBS services are idle. |
 
 <details>
-<summary><b>🖥️ System</b> — 8 targets</summary>
+<summary><b>🖥️ System</b> — 11 targets</summary>
 <br>
 
 | Target | Tier | Path / Description |
@@ -176,6 +185,9 @@ Every target is assigned one of three safety tiers:
 | Windows Error Reports (WER) | 🟢 Safe | `%LOCALAPPDATA%\Microsoft\Windows\WER` |
 | Windows CBS Servicing Logs | 🟢 Safe | `C:\Windows\Logs\CBS` |
 | DISM Servicing Logs | 🟢 Safe | `C:\Windows\Logs\DISM` |
+| System Error Reports (all users) | 🟢 Safe | `C:\ProgramData\Microsoft\Windows\WER` (administrator) |
+| Live Kernel Reports | 🟢 Safe | `C:\Windows\LiveKernelReports`: driver hang dumps, often 1-2 GB each (administrator) |
+| Blue Screen Minidumps | 🟢 Safe | `C:\Windows\Minidump` (administrator) |
 | Windows Update Download Cache | 🔴 Advanced | `C:\Windows\SoftwareDistribution\Download` |
 | Delivery Optimization Chunks | 🔴 Advanced | `C:\Windows\SoftwareDistribution\DeliveryOptimization` |
 
@@ -204,7 +216,7 @@ Every target is assigned one of three safety tiers:
 </details>
 
 <details>
-<summary><b>🛠️ Developer</b> — 6 targets</summary>
+<summary><b>🛠️ Developer</b> — 10 targets</summary>
 <br>
 
 | Target | Tier | Path / Description |
@@ -212,6 +224,10 @@ Every target is assigned one of three safety tiers:
 | Python pip Cache | 🟢 Safe | Downloaded wheel binaries and tarballs |
 | Node.js npm Cache | 🟢 Safe | `%APPDATA%\npm-cache` |
 | Yarn Package Cache | 🟢 Safe | `%LOCALAPPDATA%\Yarn\Cache` |
+| npx Package Cache | 🟡 Optional | `%LOCALAPPDATA%\npm-cache\_npx` (tools started with npx run from here) |
+| Electron Download Cache | 🟡 Optional | `%LOCALAPPDATA%\electron\Cache` |
+| Python uv Cache | 🟡 Optional | `%LOCALAPPDATA%\uv\cache` (tools started with uvx run from here) |
+| Playwright Browsers | 🟡 Optional | `%LOCALAPPDATA%\ms-playwright` (reinstall with `npx playwright install`) |
 | NuGet Package Cache | 🟡 Optional | Global package store (`%USERPROFILE%\.nuget\packages`) |
 | Gradle Build Cache | 🟡 Optional | Dependency jars and wrapper zip archives |
 | Rust Cargo Registry Cache | 🟡 Optional | Downloaded `.crate` archives |
@@ -260,8 +276,12 @@ Diskman uses a strict **fail-closed** safety model, implemented in `Test-PathSaf
 | **Reparse point & junction isolation** | Junctions and symbolic links are detected via `[System.IO.FileAttributes]::ReparsePoint`. Scans and deletions never traverse them, eliminating recursive deletion into linked directories. |
 | **Servicing state verification** | Before touching `SoftwareDistribution\Download` or Delivery Optimization, Diskman checks for active BITS transfer jobs, pending reboots (`CBS\RebootPending`, `CBS\RebootInProgress`, `CBS\PackagesPending`, `WindowsUpdate\RebootRequired`, `PostRebootReporting`), `PendingFileRenameOperations`, and `UpdateExeVolatile`. If servicing is active or cannot be verified, cleanup is skipped. Services are never stopped or inspected by name. |
 | **User profile & credential protection** | Bulk cleanup never enters `Documents`, `Desktop`, `Downloads`, `Pictures`, `Music`, `Videos`, or any `OneDrive*` folder. Browser credential and history stores (`Login Data`, `Cookies`, `Web Data`, `Local State`) are always blocked. |
+| **Cloud-synced folders** | Deleting a file inside a synced folder deletes the cloud copy too. OneDrive and every client that registers its folder with Windows (such as Dropbox and iCloud, read from `SyncRootManager`) are blocked for both bulk cleanup and single files. A Google Drive mirror folder is not registered there, so it is not detected. Large Files also skips cloud placeholders, which use no space on the disk. |
 | **Linked folders are never followed** | A cleanup target that is itself a junction or symlink (for example a cache you moved to another drive) is skipped, and nested links are removed as links without touching what they point to. |
 | **Single-file gate (Large Files Hunter)** | The Hunter may list and act on files in `Downloads`, `Videos`, `Documents` and similar folders, because you choose each file. It never offers files under `Windows`, `Program Files`, `ProgramData`, `AppData` (installed apps, WSL distros, Docker and VM disks live there), hidden tool folders such as `.vscode` (except the `.ollama`, `.cache` and `.lmstudio` AI model stores), game libraries (`steamapps`, `SteamLibrary`, `Epic Games`, `XboxGames`), VM folders, or `OneDrive*`. Use **Send to Recycle Bin** (recoverable) unless you are sure; **Permanent Delete** cannot be undone. |
+| **Works when the drive is full** | Diskman's scanners are compiled through `%TEMP%`, which fails when C: is completely full. Diskman then compiles them through a uniquely named temporary folder on another drive that has room, and removes it afterwards. If that is impossible, or PowerShell is restricted by policy, it stops with a plain explanation instead of failing mid-scan. |
+| **Elevated scripts cannot be swapped** | The diskpart script used to compact Docker/WSL disks is locked against writes and deletes, and its content is verified, before elevated diskpart reads it. |
+| **Moving apps never leaves them half-moved** | The original folder is deleted only after the copy matches file for file and byte for byte and the junction at the old path opens the copy. A file still in use, a copy error or a failed link undoes every step. A move cannot be cancelled midway, and Diskman will not close during one. Move back refuses if the old path has become a normal folder again (for example after a reinstall) and deletes nothing. The moved folder gets the permissions of the place it came from, so programs from Program Files stay protected from non-admin changes. |
 | **Honest numbers** | Space freed is measured after deletion (what was there minus what remains), never estimated. Files in use are skipped and reported in the log. |
 
 ---

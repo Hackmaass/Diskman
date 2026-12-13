@@ -1,3 +1,49 @@
+# Compiles a C# helper once per process. Add-Type compiles through %TEMP%, which fails when C: is completely full:
+# exactly when Diskman is needed most. Then it retries with a fresh, uniquely named temp folder on a drive that has room.
+function Add-DiskmanType {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$TypeName, [Parameter(Mandatory = $true)][string]$Source)
+
+    if ($TypeName -as [type]) { return }
+    try { Add-Type -TypeDefinition $Source -ErrorAction Stop; return } catch { $firstError = $_.Exception.Message }
+
+    $oldTemp = $env:TEMP; $oldTmp = $env:TMP
+    $sysDrive = if ($env:SystemDrive) { $env:SystemDrive.TrimEnd('\') + '\' } else { 'C:\' }
+    $drives = @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady -and $_.AvailableFreeSpace -gt 64MB } |
+        Sort-Object -Property @{ Expression = { $_.Name -ieq $sysDrive } })   # other drives first: the system drive is the full one
+    foreach ($d in $drives) {
+        # A new GUID-named folder, so removing it afterwards can never touch anything that was already there
+        $dir = Join-Path $d.RootDirectory.FullName ("DiskmanTemp-" + [guid]::NewGuid().ToString('N'))
+        try {
+            New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+            $env:TEMP = $dir; $env:TMP = $dir
+            Add-Type -TypeDefinition $Source -ErrorAction Stop
+            return
+        } catch {
+        } finally {
+            $env:TEMP = $oldTemp; $env:TMP = $oldTmp
+            Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Write-Warning "Could not compile $TypeName ($firstError)"
+}
+
+# Startup check: say in plain words why Diskman cannot run, instead of failing deep inside a scan
+function Assert-DiskmanRuntime {
+    [CmdletBinding()]
+    param()
+    $problem = $null
+    if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+        $problem = "PowerShell is restricted on this PC ($($ExecutionContext.SessionState.LanguageMode) mode, usually set by an organisation's security policy). Diskman cannot run here. Use Settings > System > Storage instead."
+    } elseif (-not ('Diskman.FastSize' -as [type]) -or -not ('Diskman.TreeScan' -as [type])) {
+        $problem = "Diskman could not prepare its scanner. This happens when drive $($env:SystemDrive) is completely full (Windows cannot create temporary files) or when security software blocks PowerShell from compiling code.`n`nFree a little space first: empty the Recycle Bin (right-click it on the desktop, Empty Recycle Bin) or move a large file out of Downloads, then start Diskman again."
+    }
+    if (-not $problem) { return $true }
+    Write-Host "`n[X] $problem`n" -ForegroundColor Red
+    try { [System.Windows.MessageBox]::Show($problem, 'Diskman cannot start', 'OK', 'Error') | Out-Null } catch {}
+    return $false
+}
+
 function Format-Bytes {
     [CmdletBinding()]
     param([long]$Bytes)
@@ -260,6 +306,26 @@ function Test-WindowsServicingActive {
     }
 }
 
+# Folders a cloud client keeps in sync (OneDrive, Dropbox, iCloud, Box...): deleting a file there deletes the cloud copy too.
+# Windows registers every Cloud Files sync root under SyncRootManager, so no client name is hardcoded. Read once per process.
+function Get-CloudSyncRoots {
+    [CmdletBinding()]
+    param()
+    if ($null -ne $script:CloudSyncRoots) { return $script:CloudSyncRoots }
+    $roots = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @($env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial)) { if ($p) { $roots.Add($p.TrimEnd('\')) } }
+    try {
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        foreach ($key in (Get-ChildItem -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager' -ErrorAction Stop)) {
+            $p = (Get-ItemProperty -Path (Join-Path $key.PSPath 'UserSyncRoots') -Name $sid -ErrorAction SilentlyContinue).$sid
+            if ($p) { $roots.Add(([string]$p).TrimEnd('\')) }
+        }
+    } catch {}
+    # A drive root as a sync root would block the whole drive; keep only real folders
+    $script:CloudSyncRoots = @($roots | Where-Object { $_.Length -gt 3 } | Select-Object -Unique)
+    return $script:CloudSyncRoots
+}
+
 function Test-PathSafety {
     [CmdletBinding()]
     param(
@@ -412,6 +478,8 @@ function Test-PathSafety {
                 (Join-Path $sysRoot "Temp"),
                 (Join-Path $sysRoot "Logs\CBS"),
                 (Join-Path $sysRoot "Logs\DISM"),
+                (Join-Path $sysRoot "LiveKernelReports"),
+                (Join-Path $sysRoot "Minidump"),
                 (Join-Path $sysRoot "SoftwareDistribution\Download"),
                 (Join-Path $sysRoot "SoftwareDistribution\DeliveryOptimization")
             )
@@ -479,6 +547,11 @@ function Test-PathSafety {
         $oneDrivePattern = [System.Management.Automation.WildcardPattern]::Escape($userProfile) + '\OneDrive*'
         if ($normalized -ilike $oneDrivePattern) {
             return @{ Safe = $false; Reason = "Path is inside a OneDrive synced folder." }
+        }
+        foreach ($syncRoot in (Get-CloudSyncRoots)) {
+            if (Test-IsSubpathOrEqual -Candidate $normalized -Parent $syncRoot) {
+                return @{ Safe = $false; Reason = "Path is inside a cloud-synced folder ($syncRoot): deleting it would delete the cloud copy too." }
+            }
         }
 
         # -------------------------------------------------------------

@@ -97,7 +97,8 @@ function Find-LargeFiles {
             
             # Check direct files
             foreach ($f in $dInfo.EnumerateFiles()) {
-                if ($f.Length -ge $MinSizeBytes) {
+                # Cloud placeholders (Offline, RecallOnOpen, RecallOnDataAccess) use no disk space, and deleting one deletes the cloud copy
+                if ($f.Length -ge $MinSizeBytes -and ([int]$f.Attributes -band 0x441000) -eq 0) {
                     # Safety check on file: block critical OS files
                     $safety = Test-PathSafety -Path $f.FullName -SingleFile
                     if (-not $safety.Safe) { continue }
