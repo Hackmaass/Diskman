@@ -2797,7 +2797,14 @@ function Test-InternalMoveDrive {
     if (-not $Drive -or $Drive.DriveType -ne 'Fixed' -or -not $Drive.IsReady -or $Drive.DriveFormat -ne 'NTFS' -or $Drive.Name -ieq $sys) { return $false }
     try { $bus = [string](Get-Partition -DriveLetter $Drive.Name[0] -ErrorAction Stop | Get-Disk -ErrorAction Stop | Select-Object -First 1).BusType }
     catch { return $false }
-    return ($bus -and $bus -notmatch '^(USB|1394|SD|MMC|File Backed Virtual|Virtual|Unknown)$')
+    return (Test-InternalBusType -BusType $bus)
+}
+
+# Only buses that are inside the PC. Anything else (USB, SD, iSCSI network disks, virtual disks, an unknown or numeric
+# value) is refused.
+function Test-InternalBusType {
+    param([string]$BusType)
+    return ($BusType -match '^(SATA|SAS|NVMe|RAID|ATA|SCSI|Spaces|Storage Spaces)$')
 }
 
 function Get-MoveTargetDrives {
@@ -2914,6 +2921,48 @@ function Set-MirroredAccess {
     (New-Object System.IO.DirectoryInfo $Container).SetAccessControl($sec)
 }
 
+# Permissions for "<drive>\Diskman Moved Apps" and its "Users" folder. A new folder on a second drive lets every
+# signed-in user modify, rename and delete it, so anyone could swap a moved Program Files app for their own files.
+# Here: Administrators and SYSTEM full, Users read; signed-in users may only create a folder (which they then own),
+# so per-user apps can still be moved by each person without reaching anyone else's.
+function New-MovedAppsSecurity {
+    param([switch]$AllowCreate)
+    $sec = New-Object System.Security.AccessControl.DirectorySecurity
+    $sec.SetAccessRuleProtection($true, $false)
+    $sec.SetOwner((New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'))
+    $all = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $none = [System.Security.AccessControl.InheritanceFlags]::None
+    $np = [System.Security.AccessControl.PropagationFlags]::None
+    $rule = { param($sid, $rights, $inh, $prop) New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier $sid), [System.Security.AccessControl.FileSystemRights]$rights, $inh, $prop, 'Allow') }
+    $sec.AddAccessRule((& $rule 'S-1-5-32-544' 'FullControl' $all $np))      # Administrators
+    $sec.AddAccessRule((& $rule 'S-1-5-18' 'FullControl' $all $np))          # SYSTEM
+    $sec.AddAccessRule((& $rule 'S-1-5-32-545' 'ReadAndExecute' $all $np))   # Users
+    if ($AllowCreate) {
+        $sec.AddAccessRule((& $rule 'S-1-5-11' 'CreateDirectories, ReadAndExecute' $none $np))                                       # Authenticated Users: this folder only
+        $sec.AddAccessRule((& $rule 'S-1-3-0' 'FullControl' $all ([System.Security.AccessControl.PropagationFlags]::InheritOnly)))   # CREATOR OWNER: what each user creates is theirs
+    }
+    return $sec
+}
+
+# Run as administrator before each move: lock down the moved-apps folder (and create its Users folder the same way)
+function Protect-MovedAppsBase {
+    param([string]$Base)
+    foreach ($dir in @($Base, (Join-Path $Base 'Users'))) {
+        if ((Test-ReparsePoint -Path $dir).IsReparsePoint) { throw "$dir is a link to another location; remove it first" }
+        $fresh = -not (Test-Path -LiteralPath $dir)
+        if ($fresh) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        # The Users folder is set only when Diskman creates it: by then it may hold other people's own folders
+        if ($fresh -or $dir -eq $Base) { (New-Object System.IO.DirectoryInfo $dir).SetAccessControl((New-MovedAppsSecurity -AllowCreate:($dir -ne $Base))) }
+    }
+}
+
+# Owned by Administrators, SYSTEM or TrustedInstaller: nobody else can change the folder's permissions
+function Test-TrustedOwner {
+    param([string]$Path)
+    try { $owner = (New-Object System.IO.DirectoryInfo $Path).GetAccessControl('Owner').GetOwner([System.Security.Principal.SecurityIdentifier]).Value } catch { return $false }
+    return $owner -in @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+}
+
 # Program Files needs administrator rights to change; per-user installs (AppData\Local\Programs) do not
 function Test-NeedsAdminToMove {
     param([string]$Path)
@@ -2973,12 +3022,19 @@ function Invoke-AppMove {
     if (-not (Test-MovePathLength -Path $src -Extra ($dest.Length - $src.Length))) {
         return & $fail "Not moved: some files in $name have very long paths that would pass Windows' 260-character limit on $($drive.Name.TrimEnd('\'))."
     }
-    # Every folder from the moved-apps root down must be a real folder: a planted link would send the program somewhere else
+    if ($isAdmin) {
+        try { Protect-MovedAppsBase -Base $base } catch { return & $fail "Not moved: could not set permissions on $base ($($_.Exception.Message))." }
+    }
+    # Every folder from the moved-apps root down must be a real folder: a planted link would send the program somewhere else.
+    # For Program Files apps each existing folder must also be owned by Administrators or the system: whoever owns a
+    # folder can change its permissions, and so could swap the program's files later.
+    $systemWide = Test-NeedsAdminToMove -Path $src
     $walk = $drive.RootDirectory.FullName.TrimEnd('\')
     foreach ($part in ('Diskman Moved Apps\' + $relApp).Split('\')) {
         $walk = "$walk\$part"
         if (-not (Test-Path -LiteralPath $walk)) { break }
         if ((Test-ReparsePoint -Path $walk).IsReparsePoint) { return & $fail "Not moved: $walk is a link to another location. Remove it first." }
+        if ($systemWide -and -not (Test-TrustedOwner -Path $walk)) { return & $fail "Not moved: $walk was created by another user account, so it cannot hold a program for everyone. Remove that folder first." }
     }
 
     $moving = "$src.diskman-moving"
@@ -3051,7 +3107,8 @@ function Invoke-AppMoveBack {
     }
     if (-not (Test-Path -LiteralPath $rec.NewPath -PathType Container)) { return & $fail "Not moved back: the moved copy at $($rec.NewPath) is missing. Is that drive connected?" }
 
-    $running = Get-RunningFrom -Folder $rec.NewPath
+    # A program started through the link can report either path
+    $running = @(Get-RunningFrom -Folder $rec.NewPath) + @(Get-RunningFrom -Folder $full) | Select-Object -Unique
     if ($running.Count -gt 0) { return & $fail "Not moved back: close $($running -join ', ') first, then try again." }
     $size = Get-FolderSizeFast -Path $rec.NewPath
     $sys = New-Object System.IO.DriveInfo ($full.Substring(0, 3))
@@ -3061,7 +3118,8 @@ function Invoke-AppMoveBack {
 
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     $back = "$full.diskman-returning"
-    $unlinked = $false
+    $leaving = "$($rec.NewPath).diskman-leaving"
+    $unlinked = $false; $parked = $false
     try {
         & $say "Copying $($rec.Name) ($(Format-Bytes $size.RawBytes)) back to $full..."
         $code = Invoke-AppCopy -From $rec.NewPath -To $back -Elevated $isAdmin
@@ -3069,19 +3127,30 @@ function Invoke-AppMoveBack {
         $after = Get-FolderSizeFast -Path $back
         if ($after.RawBytes -ne $size.RawBytes -or $after.FileCount -ne $size.FileCount) { throw "the copy does not match." }
 
+        # Renaming fails if any file in the moved copy is still open: nothing has changed yet at that point
+        try { [System.IO.Directory]::Move($rec.NewPath, $leaving); $parked = $true }
+        catch { throw "a file in $($rec.Name) is in use. Close the program (and its tray icon) and try again." }
+
         [System.IO.Directory]::Delete($full, $false)   # removes only the link, never what it points to
         $unlinked = $true
         [System.IO.Directory]::Move($back, $full)
     } catch {
         $why = $_.Exception.Message
-        if ($unlinked -and -not (Test-Path -LiteralPath $full)) { try { New-Item -ItemType Junction -Path $full -Value $rec.NewPath -ErrorAction Stop | Out-Null } catch { & $say "IMPORTANT: recreate the link by hand: mklink /J `"$full`" `"$($rec.NewPath)`"" } }
+        $restored = $true
+        if ($parked) { try { [System.IO.Directory]::Move($leaving, $rec.NewPath) } catch { $restored = $false } }
+        if ($unlinked -and -not (Test-Path -LiteralPath $full)) { try { New-Item -ItemType Junction -Path $full -Value $rec.NewPath -ErrorAction Stop | Out-Null } catch { $restored = $false } }
+        if (-not $restored) {
+            $m = "Not moved back: $why Undo was incomplete. Nothing was deleted. In File Explorer, make sure the folder $leaving is named $(Split-Path -Path $rec.NewPath -Leaf) again, then run in a Command Prompt: mklink /J `"$full`" `"$($rec.NewPath)`""
+            & $say $m
+            return @{ Success = $false; Message = $m }
+        }
         if (Test-Path -LiteralPath $back) { try { [System.IO.Directory]::Delete($back, $true) } catch {} }
         return & $fail "Not moved back: $why Nothing was changed; the program still runs from $($rec.NewPath)."
     }
 
     Save-MovedApps -Records @(Get-MovedApps -RecordPath $RecordPath | Where-Object { $_.OriginalPath -ine $full }) -RecordPath $RecordPath
-    try { [System.IO.Directory]::Delete($rec.NewPath, $true) }
-    catch { & $say "Moved back, but the copy at $($rec.NewPath) could not be fully deleted. Delete it later to free that space." }
+    try { [System.IO.Directory]::Delete($leaving, $true) }
+    catch { & $say "Moved back, but the old copy at $leaving could not be fully deleted. Delete it later to free that space." }
     $msg = "Moved $($rec.Name) back to $full."
     & $say $msg
     return @{ Success = $true; Message = $msg }
@@ -4632,7 +4701,7 @@ $workerFunctions = @(
     'Get-AllowedCommands', 'Invoke-AllowedCommand', 'Invoke-VhdCompact', 'Get-CompactableDisks', 'New-DiskpartCompactScript', 'New-DiskpartDetachScript', 'New-LockedScriptFile',
     'Get-AppMoveRoots', 'Get-MoveTargetDrives', 'Get-MovedAppsRecordPath', 'Get-MovedApps', 'Save-MovedApps', 'Get-ServiceBinaryPaths',
     'Find-ReparseInside', 'Test-AppMoveSource', 'Invoke-AppCopy', 'Set-MirroredAccess', 'Test-NeedsAdminToMove', 'Get-RunningFrom',
-    'Invoke-AppMove', 'Invoke-AppMoveBack', 'Get-MovableApps', 'Test-InternalMoveDrive', 'Test-MovePathLength',
+    'Invoke-AppMove', 'Invoke-AppMoveBack', 'Get-MovableApps', 'Test-InternalMoveDrive', 'Test-InternalBusType', 'Test-MovePathLength', 'New-MovedAppsSecurity', 'Protect-MovedAppsBase', 'Test-TrustedOwner',
     'Get-ScanParallelism', 'Find-TreeNode', 'Find-AppCaches', 'Test-AppCacheExcluded', 'Get-AppCacheKind', 'Get-AppCacheGroupKey', 'Get-SpaceCategory'
 )
 

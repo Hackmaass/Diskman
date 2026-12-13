@@ -782,6 +782,12 @@ if (-not $moveDrive) {
         Assert-Test "Move: the moved-apps folder keeps the source's permissions, not the other drive's defaults" ((Get-Acl -LiteralPath $container).AreAccessRulesProtected)
         Assert-Test "Move: a moved app is not offered for moving again" (-not (Test-AppMoveSource -Path $fakeApp -AllowedRoots @($moveRoot)).Ok)
 
+        # Move back while the program still has a file open in the moved copy: nothing may change
+        $backLock = [System.IO.File]::Open((Join-Path $movedTo 'app.exe'), 'Open', 'Read', 'Read')
+        $lockedBack = Invoke-AppMoveBack -Path $fakeApp -RecordPath $moveRec
+        $backLock.Dispose()
+        Assert-Test "Move back with a file in use: refused, link and moved copy intact, record kept, no leftovers" ((-not $lockedBack.Success) -and $lockedBack.Message -match 'in use' -and (Test-ReparsePoint -Path $fakeApp).IsReparsePoint -and ((Get-Content -LiteralPath (Join-Path $fakeApp 'data\cfg.ini')) -eq 'setting=1') -and (Test-Path -LiteralPath (Join-Path $movedTo 'sub\deep\x.bin')) -and -not (Test-Path -LiteralPath "$fakeApp.diskman-returning") -and -not (Test-Path -LiteralPath "$movedTo.diskman-leaving") -and @(Get-MovedApps -RecordPath $moveRec).Count -eq 1) "Message: $($lockedBack.Message)"
+
         $back = Invoke-InWorker -Script 'Invoke-AppMoveBack -Path $P -RecordPath $J' -Vars $moveVars | Select-Object -Last 1
         Assert-Test "Move back: restores a real folder with every file, removes the copy and the record" ($back.Success -and -not (Test-ReparsePoint -Path $fakeApp).IsReparsePoint -and (Test-Path -LiteralPath (Join-Path $fakeApp 'sub\deep\x.bin')) -and -not (Test-Path -LiteralPath $movedTo) -and @(Get-MovedApps -RecordPath $moveRec).Count -eq 0) "Message: $($back.Message)"
 
@@ -805,7 +811,17 @@ if (-not $moveDrive) {
         Assert-Test "Failure after the link was made: link removed, original folder back with every file, copy deleted" ((-not $late.Success) -and $late.Message -match 'Nothing was changed' -and -not (Test-ReparsePoint -Path $fakeApp).IsReparsePoint -and (Test-Path -LiteralPath (Join-Path $fakeApp 'sub\deep\x.bin')) -and -not (Test-Path -LiteralPath "$fakeApp.diskman-moving") -and -not (Test-Path -LiteralPath $movedTo)) "Message: $($late.Message)"
 
         Assert-Test "Without long-path support, a file whose new path passes 260 characters is refused before copying" ((-not (Test-MovePathLength -Path $fakeApp -Extra 250 -LongPathsEnabled $false)) -and (Test-MovePathLength -Path $fakeApp -Extra 5 -LongPathsEnabled $false))
-        Assert-Test "USB, network and virtual drives are never move targets (only disks on an internal bus)" (@(Get-MoveTargetDrives).Count -eq @([System.IO.DriveInfo]::GetDrives() | Where-Object { Test-InternalMoveDrive -Drive $_ }).Count -and -not (Test-InternalMoveDrive -Drive $null))
+        Assert-Test "Only internal buses are move targets: USB, iSCSI, SD, virtual, unknown and numeric bus values are refused" ((Test-InternalBusType 'NVMe') -and (Test-InternalBusType 'SATA') -and -not (Test-InternalBusType 'USB') -and -not (Test-InternalBusType 'iSCSI') -and -not (Test-InternalBusType 'SD') -and -not (Test-InternalBusType 'File Backed Virtual') -and -not (Test-InternalBusType '7') -and -not (Test-InternalBusType '') -and -not (Test-InternalMoveDrive -Drive $null))
+
+        # The moved-apps folder must not let ordinary users change, rename or delete what an administrator moved there
+        $risky = [System.Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership, WriteData, AppendData'
+        foreach ($variant in @($false, $true)) {
+            $sd = New-MovedAppsSecurity -AllowCreate:$variant
+            $rules = @($sd.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))
+            $userRules = @($rules | Where-Object { $_.IdentityReference.Value -in @('S-1-5-32-545', 'S-1-5-11', 'S-1-1-0') })
+            $tooMuch = @($userRules | Where-Object { ($_.FileSystemRights -band $risky) -and -not ($_.FileSystemRights -eq ([System.Security.AccessControl.FileSystemRights]'CreateDirectories, ReadAndExecute, Synchronize') -and $_.InheritanceFlags -eq 'None') })
+            Assert-Test "Moved-apps folder permissions (AllowCreate=$variant): owned by Administrators, not inherited, users can at most create a folder here" ($sd.AreAccessRulesProtected -and $sd.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544' -and $tooMuch.Count -eq 0) ("User rules: " + (($userRules | ForEach-Object { "$($_.IdentityReference)=$($_.FileSystemRights)/$($_.InheritanceFlags)" }) -join '; '))
+        }
 
         # A link planted inside the moved-apps folder would send the program elsewhere: refuse
         $plantTarget = Join-Path $moveBox 'planted'; New-Item -ItemType Directory -Path $plantTarget -Force | Out-Null

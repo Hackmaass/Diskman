@@ -235,7 +235,7 @@ $workerFunctions = @(
     'Get-AllowedCommands', 'Invoke-AllowedCommand', 'Invoke-VhdCompact', 'Get-CompactableDisks', 'New-DiskpartCompactScript', 'New-DiskpartDetachScript', 'New-LockedScriptFile',
     'Get-AppMoveRoots', 'Get-MoveTargetDrives', 'Get-MovedAppsRecordPath', 'Get-MovedApps', 'Save-MovedApps', 'Get-ServiceBinaryPaths',
     'Find-ReparseInside', 'Test-AppMoveSource', 'Invoke-AppCopy', 'Set-MirroredAccess', 'Test-NeedsAdminToMove', 'Get-RunningFrom',
-    'Invoke-AppMove', 'Invoke-AppMoveBack', 'Get-MovableApps', 'Test-InternalMoveDrive', 'Test-MovePathLength',
+    'Invoke-AppMove', 'Invoke-AppMoveBack', 'Get-MovableApps', 'Test-InternalMoveDrive', 'Test-InternalBusType', 'Test-MovePathLength', 'New-MovedAppsSecurity', 'Protect-MovedAppsBase', 'Test-TrustedOwner',
     'Get-ScanParallelism', 'Find-TreeNode', 'Find-AppCaches', 'Test-AppCacheExcluded', 'Get-AppCacheKind', 'Get-AppCacheGroupKey', 'Get-SpaceCategory'
 )
 
