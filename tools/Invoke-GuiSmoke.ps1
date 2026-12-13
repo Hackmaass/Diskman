@@ -119,8 +119,7 @@ $smoke.add_Tick({
         $wait,
         # Cancel a drive scan through the real code path
         { Start-SpaceScan },
-        { & $delay 3 },
-        { Stop-BackgroundJob -Slot scan },
+        { Stop-BackgroundJob -Slot scan },   # the next tick: a warm-cache scan can finish in about 4 seconds
         $wait,
         { & $note ("CANCEL SCAN: partial=$($global:ScanPartial) sub=[$($txtOverviewSub.Text)]") },
         # Cancel a slow action job through the real code path (the job engine is shared by every action)

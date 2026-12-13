@@ -347,7 +347,7 @@ function Get-MovableApps {
         $bytes = [long](Get-FolderSizeFast -Path $path).RawBytes
         $rows.Add([PSCustomObject]@{
             Name = $names[0]; Path = $path; Bytes = $bytes; DisplaySize = Format-Bytes $bytes
-            CanMove = (-not $status); NeedsAdmin = [bool]$needsAdmin; IsMoved = $false; NewPath = $null
+            CanMove = (-not $status); NeedsAdmin = [bool]$needsAdmin; IsMoved = $false; LinkOk = $false; NewPath = $null
             Status = $(if ($status) { $status } elseif ($needsAdmin) { 'Can move as administrator' } else { 'Can move' })
         })
     }
@@ -355,8 +355,8 @@ function Get-MovableApps {
         $ok = (Test-ReparsePoint -Path $rec.OriginalPath).IsReparsePoint
         $rows.Add([PSCustomObject]@{
             Name = $rec.Name; Path = $rec.OriginalPath; Bytes = [long]$rec.Bytes; DisplaySize = Format-Bytes ([long]$rec.Bytes)
-            CanMove = $false; NeedsAdmin = (-not $isAdmin -and (Test-NeedsAdminToMove -Path $rec.OriginalPath)); IsMoved = $true; NewPath = $rec.NewPath
-            Status = $(if ($ok) { "Moved to $($rec.NewPath.Substring(0, 2))" } else { 'Moved, but the link at the old path is gone (reinstalled?)' })
+            CanMove = $false; NeedsAdmin = (-not $isAdmin -and (Test-NeedsAdminToMove -Path $rec.OriginalPath)); IsMoved = $true; LinkOk = [bool]$ok; NewPath = $rec.NewPath
+            Status = $(if ($ok) { "Moved to $($rec.NewPath.Substring(0, 2))" } else { 'Back on {0}: an update or reinstall replaced it. The old copy on {1} can be deleted (Open folder).' -f $rec.OriginalPath.Substring(0, 2), $rec.NewPath.Substring(0, 2) })
         })
     }
     return @($rows | Sort-Object -Property @{ Expression = { $_.IsMoved }; Descending = $true }, @{ Expression = { $_.CanMove }; Descending = $true }, @{ Expression = { $_.Bytes }; Descending = $true })

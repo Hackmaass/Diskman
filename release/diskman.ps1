@@ -3122,7 +3122,7 @@ function Get-MovableApps {
         $bytes = [long](Get-FolderSizeFast -Path $path).RawBytes
         $rows.Add([PSCustomObject]@{
             Name = $names[0]; Path = $path; Bytes = $bytes; DisplaySize = Format-Bytes $bytes
-            CanMove = (-not $status); NeedsAdmin = [bool]$needsAdmin; IsMoved = $false; NewPath = $null
+            CanMove = (-not $status); NeedsAdmin = [bool]$needsAdmin; IsMoved = $false; LinkOk = $false; NewPath = $null
             Status = $(if ($status) { $status } elseif ($needsAdmin) { 'Can move as administrator' } else { 'Can move' })
         })
     }
@@ -3130,8 +3130,8 @@ function Get-MovableApps {
         $ok = (Test-ReparsePoint -Path $rec.OriginalPath).IsReparsePoint
         $rows.Add([PSCustomObject]@{
             Name = $rec.Name; Path = $rec.OriginalPath; Bytes = [long]$rec.Bytes; DisplaySize = Format-Bytes ([long]$rec.Bytes)
-            CanMove = $false; NeedsAdmin = (-not $isAdmin -and (Test-NeedsAdminToMove -Path $rec.OriginalPath)); IsMoved = $true; NewPath = $rec.NewPath
-            Status = $(if ($ok) { "Moved to $($rec.NewPath.Substring(0, 2))" } else { 'Moved, but the link at the old path is gone (reinstalled?)' })
+            CanMove = $false; NeedsAdmin = (-not $isAdmin -and (Test-NeedsAdminToMove -Path $rec.OriginalPath)); IsMoved = $true; LinkOk = [bool]$ok; NewPath = $rec.NewPath
+            Status = $(if ($ok) { "Moved to $($rec.NewPath.Substring(0, 2))" } else { 'Back on {0}: an update or reinstall replaced it. The old copy on {1} can be deleted (Open folder).' -f $rec.OriginalPath.Substring(0, 2), $rec.NewPath.Substring(0, 2) })
         })
     }
     return @($rows | Sort-Object -Property @{ Expression = { $_.IsMoved }; Descending = $true }, @{ Expression = { $_.CanMove }; Descending = $true }, @{ Expression = { $_.Bytes }; Descending = $true })
@@ -3401,6 +3401,8 @@ $embeddedXaml = @'
         <SolidColorBrush x:Key="AccentStrong" Color="#0077B6"/>
         <SolidColorBrush x:Key="InputBg" Color="#202026"/>
         <SolidColorBrush x:Key="OnAccent" Color="#FFFFFF"/>
+        <!-- Selected rows: a dark tint, so the cyan, teal and amber values in the row stay readable (all pairs at least 4.5:1) -->
+        <SolidColorBrush x:Key="SelectionBg" Color="#123A4C"/>
 
         <!-- Keyboard focus ring (visible for Tab navigation, hidden for mouse clicks) -->
         <Style x:Key="FocusRing">
@@ -3707,8 +3709,8 @@ $embeddedXaml = @'
             </Setter>
             <Style.Triggers>
                 <Trigger Property="IsSelected" Value="True">
-                    <Setter Property="Background" Value="{StaticResource AccentStrong}"/>
-                    <Setter Property="Foreground" Value="{StaticResource OnAccent}"/>
+                    <Setter Property="Background" Value="{StaticResource SelectionBg}"/>
+                    <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
                 </Trigger>
             </Style.Triggers>
         </Style>
@@ -3723,8 +3725,8 @@ $embeddedXaml = @'
                     <Setter Property="Background" Value="#25252C"/>
                 </Trigger>
                 <Trigger Property="IsSelected" Value="True">
-                    <Setter Property="Background" Value="{StaticResource AccentStrong}"/>
-                    <Setter Property="Foreground" Value="{StaticResource OnAccent}"/>
+                    <Setter Property="Background" Value="{StaticResource SelectionBg}"/>
+                    <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
                 </Trigger>
             </Style.Triggers>
         </Style>
@@ -3971,7 +3973,7 @@ $embeddedXaml = @'
                                         </DataGridTextColumn.ElementStyle>
                                     </DataGridTextColumn>
                                     <DataGridTextColumn Header="Size" Binding="{Binding DisplaySize}" SortMemberPath="Bytes" Width="90" FontWeight="Bold" Foreground="{StaticResource AccentCyan}"/>
-                                    <DataGridTextColumn Header="% of drive" Binding="{Binding PctText}" SortMemberPath="PctValue" Width="70"/>
+                                    <DataGridTextColumn Header="% of drive" Binding="{Binding PctText}" SortMemberPath="PctValue" Width="88"/>
                                     <DataGridTextColumn Header="What to do" Binding="{Binding Insight}" Width="190"/>
                                 </DataGrid.Columns>
                             </DataGrid>
@@ -4347,10 +4349,10 @@ $embeddedXaml = @'
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
 
-                        <TextBlock Grid.Column="0" Text="Junk Category: " Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                        <TextBlock Grid.Column="0" Text="Category" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,8,0"/>
                         <ComboBox x:Name="CmbInspectTarget" AutomationProperties.Name="Junk category" Grid.Column="1" Height="28" Margin="0,0,8,0"/>
                         <Button x:Name="BtnRefreshInspectFiles" Grid.Column="2" Content="Load Files" Margin="0,0,12,0"/>
-                        <TextBlock x:Name="TxtInspectSummary" Grid.Column="3" Text="Select a category and click Load Files to inspect individual files." Foreground="{StaticResource AccentTeal}" VerticalAlignment="Center" HorizontalAlignment="Right" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="TxtInspectSummary" Grid.Column="3" Text="" Foreground="{StaticResource AccentTeal}" VerticalAlignment="Center" TextAlignment="Right" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" FontWeight="SemiBold"/>
                     </Grid>
 
                     <!-- File Items Table -->
@@ -4392,7 +4394,7 @@ $embeddedXaml = @'
         </TabControl>
 
         <!-- Bottom Console / Output Terminal -->
-        <GroupBox Grid.Row="2" Header="Activity &amp; Execution Log" Margin="0,10,0,0">
+        <GroupBox x:Name="GroupLog" Grid.Row="2" Header="Activity &amp; Execution Log" Margin="0,10,0,0">
             <TextBox x:Name="TxtConsoleLog" AutomationProperties.Name="Activity log" Background="{StaticResource ConsoleBg}" Foreground="{StaticResource AccentTeal}" FontFamily="Consolas, monospace" FontSize="11" BorderThickness="0" IsReadOnly="True" VerticalScrollBarVisibility="Auto" TextWrapping="Wrap"/>
         </GroupBox>
 
@@ -4455,6 +4457,11 @@ function Log-Console {
         if ($txtConsoleLog.Text.Length -gt 200000) { $txtConsoleLog.Text = $txtConsoleLog.Text.Substring(100000) }
         $txtConsoleLog.AppendText("$timestamp $prefix $Message`r`n")
         $txtConsoleLog.ScrollToEnd()
+    }
+    # On short windows the log panel is hidden: the status bar carries the newest line instead (full text on hover)
+    if ($groupLog -and $groupLog.Visibility -ne 'Visible' -and $txtGlobalStat) {
+        $txtGlobalStat.ToolTip = "$timestamp $prefix $Message"
+        if (-not $global:Jobs.action) { $txtGlobalStat.Text = "$prefix $Message" }
     }
     Write-AuditLog ("{0:yyyy-MM-dd HH:mm:ss} {1} {2}" -f (Get-Date), $prefix, $Message)
 }
@@ -5761,7 +5768,7 @@ function Start-MoveAppsLoad {
         param($out)
         $rows = @($out | Where-Object { $_ -and $_.Path })
         foreach ($r in $rows) {
-            $key = if ($r.IsMoved) { 'Moved' } elseif ($r.CanMove -and $r.NeedsAdmin) { 'Admin' } elseif ($r.CanMove) { 'Ready' } else { 'No' }
+            $key = if ($r.IsMoved -and $r.LinkOk) { 'Moved' } elseif ($r.IsMoved) { 'Admin' } elseif ($r.CanMove -and $r.NeedsAdmin) { 'Admin' } elseif ($r.CanMove) { 'Ready' } else { 'No' }
             $r | Add-Member -NotePropertyName StatusBrush -NotePropertyValue $moveBrushes[$key] -Force
         }
         $gridMoveApps.ItemsSource = $rows
@@ -5780,7 +5787,7 @@ function Show-MoveSelection {
     $sel = $gridMoveApps.SelectedItem
     $busy = [bool]$global:Jobs.action
     $btnMoveOpen.IsEnabled = [bool]$sel
-    $btnMoveBack.IsEnabled = $sel -and $sel.IsMoved -and -not $busy
+    $btnMoveBack.IsEnabled = $sel -and $sel.IsMoved -and $sel.LinkOk -and -not $busy
     $target = $cmbMoveTarget.SelectedItem
     $btnMoveApp.Content = if ($target) { "Move to $($target.Tag.TrimEnd('\'))" } else { 'Move' }
     $btnMoveApp.IsEnabled = $sel -and $sel.CanMove -and $target -and -not $busy
@@ -5789,7 +5796,7 @@ function Show-MoveSelection {
         if ($cmbMoveTarget.Items.Count -gt 0) { $txtMoveSelected.Text = 'Select a program to see what moving it does.' }
         return
     }
-    $txtMoveSelected.Text = if ($sel.IsMoved) { "$($sel.Name) ($($sel.DisplaySize)) runs from $($sel.NewPath). Move back returns it to $($sel.Path)." }
+    $txtMoveSelected.Text = if ($sel.IsMoved -and $sel.LinkOk) { "$($sel.Name) ($($sel.DisplaySize)) runs from $($sel.NewPath). Move back returns it to $($sel.Path)." }
         elseif ($sel.CanMove -and $target) { "$($sel.Name) ($($sel.DisplaySize)) will move to $($target.Tag.TrimEnd('\')) and free $($sel.DisplaySize) on $driveLetter. It keeps working from its usual location." }
         else { "$($sel.Name): $($sel.Status)" }
 }
@@ -5939,13 +5946,15 @@ $window.MinWidth  = [math]::Min($window.MinWidth, $workArea.Width)
 $window.MinHeight = [math]::Min($window.MinHeight, $workArea.Height)
 $window.Width     = [math]::Min($window.Width, $workArea.Width)
 $window.Height    = [math]::Min($window.Height, $workArea.Height)
-# On short windows the log gives up height so the lists and their action buttons stay visible; on normal ones the
+# On short windows the log panel is hidden (its newest line goes to the status bar) so the lists and their action buttons stay visible; on normal ones the
 # Cleaner's explanation cards (what is deleted, why it is safe, what happens next) get room for several lines
 $rowLog = Find-Control "RowLog"
+$groupLog = Find-Control "GroupLog"
 $borderCategoryDetails = Find-Control "BorderCategoryDetails"
 $window.add_SizeChanged({
     $short = $window.ActualHeight -lt 760
-    $rowLog.Height = New-Object System.Windows.GridLength ($(if ($short) { 64 } else { 96 }))
+    $rowLog.Height = if ($short) { [System.Windows.GridLength]::Auto } else { New-Object System.Windows.GridLength 96 }
+    $groupLog.Visibility = if ($short) { 'Collapsed' } else { 'Visible' }
     $borderCategoryDetails.Height = if ($short) { 116 } else { 168 }
 })
 

@@ -31,7 +31,12 @@ $pairs = @(
     @('Badge SAFE',                      '#141416', '#2EC4B6'),
     @('Badge OPTIONAL',                  '#141416', '#FFB703'),
     @('Badge ADVANCED',                  '#FFFFFF', '#C1121F'),
-    @('Selected row / primary button',   '#FFFFFF', '#0077B6'),
+    @('Primary button text',             '#FFFFFF', '#0077B6'),
+    @('Selected row text',               '#EDEDED', '#123A4C'),
+    @('Selected row size (cyan)',        '#00B4D8', '#123A4C'),
+    @('Selected row moved (teal)',       '#2EC4B6', '#123A4C'),
+    @('Selected row needs admin (amber)','#FFB703', '#123A4C'),
+    @('Selected row reason (grey)',      '#A1A1AA', '#123A4C'),
     @('Danger button',                   '#FFFFFF', '#9D0208'),
     @('Log text on console',             '#2EC4B6', '#0D0D0F'),
     @('Tab (inactive) text',             '#A1A1AA', '#1C1C20')

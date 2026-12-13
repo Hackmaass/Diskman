@@ -796,6 +796,8 @@ if (-not $moveDrive) {
         Save-MovedApps -Records @([PSCustomObject]@{ Name = 'FakeApp'; OriginalPath = $fakeApp; NewPath = $keep; Bytes = 1; MovedAt = '2026-01-01' }) -RecordPath $moveRec
         $refuse = Invoke-AppMoveBack -Path $fakeApp -RecordPath $moveRec
         Assert-Test "Move back refuses when the old path is a normal folder again, and deletes nothing" ((-not $refuse.Success) -and (Test-Path -LiteralPath (Join-Path $keep 'k.txt')) -and (Test-Path -LiteralPath (Join-Path $fakeApp 'app.exe')))
+        $stale = @(Get-MovableApps -RecordPath $moveRec | Where-Object { $_.Path -eq $fakeApp })
+        Assert-Test "An app an update put back on C: is listed as such, with Move back off and the old copy pointed out" ($stale.Count -eq 1 -and $stale[0].IsMoved -and -not $stale[0].LinkOk -and $stale[0].Status -like 'Back on C:*') "Status: $($stale.Status)"
 
         # Failure after the link exists (record file cannot be written): every step must be undone
         $badRec = Join-Path $moveBox 'rec-is-a-folder'; New-Item -ItemType Directory -Path $badRec -Force | Out-Null

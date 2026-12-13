@@ -62,6 +62,11 @@ function Log-Console {
         $txtConsoleLog.AppendText("$timestamp $prefix $Message`r`n")
         $txtConsoleLog.ScrollToEnd()
     }
+    # On short windows the log panel is hidden: the status bar carries the newest line instead (full text on hover)
+    if ($groupLog -and $groupLog.Visibility -ne 'Visible' -and $txtGlobalStat) {
+        $txtGlobalStat.ToolTip = "$timestamp $prefix $Message"
+        if (-not $global:Jobs.action) { $txtGlobalStat.Text = "$prefix $Message" }
+    }
     Write-AuditLog ("{0:yyyy-MM-dd HH:mm:ss} {1} {2}" -f (Get-Date), $prefix, $Message)
 }
 
@@ -1367,7 +1372,7 @@ function Start-MoveAppsLoad {
         param($out)
         $rows = @($out | Where-Object { $_ -and $_.Path })
         foreach ($r in $rows) {
-            $key = if ($r.IsMoved) { 'Moved' } elseif ($r.CanMove -and $r.NeedsAdmin) { 'Admin' } elseif ($r.CanMove) { 'Ready' } else { 'No' }
+            $key = if ($r.IsMoved -and $r.LinkOk) { 'Moved' } elseif ($r.IsMoved) { 'Admin' } elseif ($r.CanMove -and $r.NeedsAdmin) { 'Admin' } elseif ($r.CanMove) { 'Ready' } else { 'No' }
             $r | Add-Member -NotePropertyName StatusBrush -NotePropertyValue $moveBrushes[$key] -Force
         }
         $gridMoveApps.ItemsSource = $rows
@@ -1386,7 +1391,7 @@ function Show-MoveSelection {
     $sel = $gridMoveApps.SelectedItem
     $busy = [bool]$global:Jobs.action
     $btnMoveOpen.IsEnabled = [bool]$sel
-    $btnMoveBack.IsEnabled = $sel -and $sel.IsMoved -and -not $busy
+    $btnMoveBack.IsEnabled = $sel -and $sel.IsMoved -and $sel.LinkOk -and -not $busy
     $target = $cmbMoveTarget.SelectedItem
     $btnMoveApp.Content = if ($target) { "Move to $($target.Tag.TrimEnd('\'))" } else { 'Move' }
     $btnMoveApp.IsEnabled = $sel -and $sel.CanMove -and $target -and -not $busy
@@ -1395,7 +1400,7 @@ function Show-MoveSelection {
         if ($cmbMoveTarget.Items.Count -gt 0) { $txtMoveSelected.Text = 'Select a program to see what moving it does.' }
         return
     }
-    $txtMoveSelected.Text = if ($sel.IsMoved) { "$($sel.Name) ($($sel.DisplaySize)) runs from $($sel.NewPath). Move back returns it to $($sel.Path)." }
+    $txtMoveSelected.Text = if ($sel.IsMoved -and $sel.LinkOk) { "$($sel.Name) ($($sel.DisplaySize)) runs from $($sel.NewPath). Move back returns it to $($sel.Path)." }
         elseif ($sel.CanMove -and $target) { "$($sel.Name) ($($sel.DisplaySize)) will move to $($target.Tag.TrimEnd('\')) and free $($sel.DisplaySize) on $driveLetter. It keeps working from its usual location." }
         else { "$($sel.Name): $($sel.Status)" }
 }
@@ -1545,13 +1550,15 @@ $window.MinWidth  = [math]::Min($window.MinWidth, $workArea.Width)
 $window.MinHeight = [math]::Min($window.MinHeight, $workArea.Height)
 $window.Width     = [math]::Min($window.Width, $workArea.Width)
 $window.Height    = [math]::Min($window.Height, $workArea.Height)
-# On short windows the log gives up height so the lists and their action buttons stay visible; on normal ones the
+# On short windows the log panel is hidden (its newest line goes to the status bar) so the lists and their action buttons stay visible; on normal ones the
 # Cleaner's explanation cards (what is deleted, why it is safe, what happens next) get room for several lines
 $rowLog = Find-Control "RowLog"
+$groupLog = Find-Control "GroupLog"
 $borderCategoryDetails = Find-Control "BorderCategoryDetails"
 $window.add_SizeChanged({
     $short = $window.ActualHeight -lt 760
-    $rowLog.Height = New-Object System.Windows.GridLength ($(if ($short) { 64 } else { 96 }))
+    $rowLog.Height = if ($short) { [System.Windows.GridLength]::Auto } else { New-Object System.Windows.GridLength 96 }
+    $groupLog.Visibility = if ($short) { 'Collapsed' } else { 'Visible' }
     $borderCategoryDetails.Height = if ($short) { 116 } else { 168 }
 })
 
