@@ -89,6 +89,27 @@ $smoke.add_Tick({
           & $note ("MOVE APPS: rows=$($rows.Count) movable=$(@($rows | Where-Object CanMove).Count) targets=$($cmbMoveTarget.Items.Count) button=[$($btnMoveApp.Content)] enabled=$($btnMoveApp.IsEnabled) text=[$($txtMoveSelected.Text)]") },
         { },
         { & $shot "8b_move_apps"; $mainTabControl.SelectedItem = $tabOverview },
+        # A real move and move back through the UI code path, on a sandbox app (its own record file, never the user's)
+        { $global:SmokeDrive = Get-MoveTargetDrives | Where-Object { $_.FreeBytes -gt 500MB } | Select-Object -First 1
+          $global:SmokeApp = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) "Programs\DiskmanSmokeApp_$([guid]::NewGuid().ToString('N'))"
+          $global:SmokeRec = Join-Path $outDir 'moved-apps.json'
+          New-Item -ItemType Directory -Path (Join-Path $global:SmokeApp 'bin') -Force | Out-Null
+          [System.IO.File]::WriteAllBytes((Join-Path $global:SmokeApp 'bin\app.exe'), (New-Object byte[] 2MB)); Set-Content -Path (Join-Path $global:SmokeApp 'settings.ini') -Value 'ok=1'
+          $global:SmokeRow = [PSCustomObject]@{ Name = 'Smoke App'; Path = $global:SmokeApp; DisplaySize = '2 MB'; CanMove = $true; NeedsAdmin = $false; IsMoved = $false; LinkOk = $false }
+          if ($global:SmokeDrive) { Start-AppMove -Row $global:SmokeRow -DriveRoot $global:SmokeDrive.Root -RecordPath $global:SmokeRec; Stop-BackgroundJob -Slot action } },
+        $waitAction,
+        { $ok = $global:LastMoveResult -and $global:LastMoveResult.Success
+          & $note ("MOVE UI PATH: drive=$($global:SmokeDrive.Root) success=$ok link=$((Test-ReparsePoint -Path $global:SmokeApp).IsReparsePoint) fileThroughLink=$((Get-Content -LiteralPath (Join-Path $global:SmokeApp 'settings.ini') -ErrorAction SilentlyContinue) -eq 'ok=1') confirmAsked=$($global:LastConfirm -match 'Keep the') stopRefused=$($txtConsoleLog.Text -match 'cannot be stopped safely') msg=[$($global:LastMoveResult.Message)]")
+          $global:SmokeMovedTo = $global:LastMoveResult.NewPath
+          $global:SmokeRow.IsMoved = $true; $global:SmokeRow.LinkOk = $true
+          Start-AppMoveBack -Row $global:SmokeRow -RecordPath $global:SmokeRec },
+        $waitAction,
+        { & $note ("MOVE BACK UI PATH: success=$($global:LastMoveResult.Success) realFolder=$(-not (Test-ReparsePoint -Path $global:SmokeApp).IsReparsePoint) filesBack=$(Test-Path -LiteralPath (Join-Path $global:SmokeApp 'bin\app.exe')) copyGone=$(-not ($global:SmokeMovedTo -and (Test-Path -LiteralPath $global:SmokeMovedTo))) msg=[$($global:LastMoveResult.Message)]")
+          if ((Test-ReparsePoint -Path $global:SmokeApp).IsReparsePoint) { [System.IO.Directory]::Delete($global:SmokeApp, $false) }
+          if (Test-Path -LiteralPath $global:SmokeApp) { Remove-Item -LiteralPath $global:SmokeApp -Recurse -Force }
+          if ($global:SmokeMovedTo -and (Test-Path -LiteralPath $global:SmokeMovedTo)) { Remove-Item -LiteralPath $global:SmokeMovedTo -Recurse -Force }
+          # Empty parents of the sandbox copy only; a folder holding real moved apps is never empty, so it stays
+          if ($global:SmokeMovedTo) { $up = Split-Path -Parent $global:SmokeMovedTo; while ($up -and $up.Length -gt 3 -and (Test-Path -LiteralPath $up) -and @(Get-ChildItem -LiteralPath $up -Force).Count -eq 0) { [System.IO.Directory]::Delete($up, $false); $up = Split-Path -Parent $up } } },
         {
             $drive = Get-DriveState
             $rows = Get-SpaceAccounting -Root $global:SpaceTree -UsedBytes $drive.Used -Elevated $isAdmin

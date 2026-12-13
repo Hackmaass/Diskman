@@ -2934,6 +2934,7 @@ function Invoke-AppMove {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][string]$DriveRoot,
+        [string]$Name = '',
         [string[]]$AllowedRoots = (Get-AppMoveRoots),
         [string]$RecordPath = (Get-MovedAppsRecordPath),
         [scriptblock]$OnLine = $null
@@ -2944,7 +2945,7 @@ function Invoke-AppMove {
     $check = Test-AppMoveSource -Path $Path -AllowedRoots $AllowedRoots
     if (-not $check.Ok) { return & $fail "Not moved: $($check.Reason)" }
     $src = $check.FullPath
-    $name = Split-Path -Path $src -Leaf
+    $name = if ($Name) { $Name } else { Split-Path -Path $src -Leaf }   # the program's display name when the list gives one
 
     $drive = [System.IO.DriveInfo]::GetDrives() | Where-Object { $_.Name -ieq ($DriveRoot.TrimEnd('\') + '\') } | Select-Object -First 1
     if (-not (Test-InternalMoveDrive -Drive $drive)) {
@@ -3016,7 +3017,7 @@ function Invoke-AppMove {
         if ($renamed) { try { [System.IO.Directory]::Move($moving, $src) } catch { $stuck = $true } }
         if ($stuck) {
             # Keep the copy: with the original folder renamed, it may be the only working one
-            $m = "Not moved: $why Undo was incomplete: rename the folder $moving back to $name by hand (in File Explorer). Nothing was deleted; a full copy is also at $dest."
+            $m = "Not moved: $why Undo was incomplete: rename the folder $moving back to $(Split-Path -Path $src -Leaf) by hand (in File Explorer). Nothing was deleted; a full copy is also at $dest."
             & $say $m
             return @{ Success = $false; Message = $m }
         }
@@ -5818,42 +5819,44 @@ $btnMoveOpen.add_Click({
     $sel = $gridMoveApps.SelectedItem
     if ($sel) { $p = if ($sel.IsMoved -and (Test-Path -LiteralPath $sel.NewPath)) { $sel.NewPath } else { $sel.Path }; Start-Process explorer.exe -ArgumentList "`"$p`"" }
 })
-$btnMoveApp.add_Click({
-    $sel = $gridMoveApps.SelectedItem; $target = $cmbMoveTarget.SelectedItem
-    if (-not $sel -or -not $sel.CanMove -or -not $target) { return }
-    if ($sel.NeedsAdmin -and -not $isAdmin) { Restart-AsAdministrator; return }
-    $drive = $target.Tag.TrimEnd('\')
-    $msg = "Move $($sel.Name) to the $drive drive?`n`nFrom: $($sel.Path)`nTo:     $($drive)\Diskman Moved Apps\...`nSize:  $($sel.DisplaySize)`n`n" +
-           "Close $($sel.Name) first. Diskman copies it, checks every file, then removes it from $driveLetter and leaves a link, so shortcuts, settings and updates keep working.`n`n" +
+# Move and Move back: functions (not inline handlers) so the smoke run can drive the real path on a sandbox app
+function Complete-AppMoveJob {
+    param($out, [string]$NoResult)
+    $r = @($out | Where-Object { $_ -is [hashtable] }) | Select-Object -Last 1
+    $global:LastMoveResult = $r
+    if ($r -and $r.Success) { Log-Console $r.Message 'SUCCESS' }
+    else { $m = if ($r) { $r.Message } else { $NoResult }; Log-Console $m 'ERROR'; Show-Info $m 'Diskman' 'Warning' }
+    Start-MoveAppsLoad
+}
+
+function Start-AppMove {
+    param($Row, [string]$DriveRoot, [string]$RecordPath = (Get-MovedAppsRecordPath))
+    if (-not $Row -or -not $Row.CanMove -or -not $DriveRoot) { return }
+    if ($Row.NeedsAdmin -and -not $isAdmin) { Restart-AsAdministrator; return }
+    $drive = $DriveRoot.TrimEnd('\')
+    $msg = "Move $($Row.Name) to the $drive drive?`n`nFrom: $($Row.Path)`nTo:     $($drive)\Diskman Moved Apps\...`nSize:  $($Row.DisplaySize)`n`n" +
+           "Close $($Row.Name) first. Diskman copies it, checks every file, then removes it from $driveLetter and leaves a link, so shortcuts, settings and updates keep working.`n`n" +
            "Keep the $drive drive in this PC: the program will not start without it. You can move it back from this tab at any time."
-    if (-not (Confirm-Action $msg "Move $($sel.Name)" 'Question')) { return }
-    Start-BackgroundJob -Status "Moving $($sel.Name) to $drive" -Context @{ NoCancel = $true } `
-        -Vars @{ P = $sel.Path; D = $target.Tag } `
-        -Work { Invoke-AppMove -Path $P -DriveRoot $D -OnLine { param($t) $LogQueue.Enqueue(@($t, 'INFO')) } } `
-        -OnDone {
-            param($out)
-            $r = @($out | Where-Object { $_ -is [hashtable] }) | Select-Object -Last 1
-            if ($r -and $r.Success) { Log-Console $r.Message 'SUCCESS' }
-            else { $m = if ($r) { $r.Message } else { 'The move did not report a result. Check the log above.' }; Log-Console $m 'ERROR'; Show-Info $m 'Diskman' 'Warning' }
-            Start-MoveAppsLoad
-        }
-})
-$btnMoveBack.add_Click({
-    $sel = $gridMoveApps.SelectedItem
-    if (-not $sel -or -not $sel.IsMoved) { return }
-    if ($sel.NeedsAdmin -and -not $isAdmin) { Restart-AsAdministrator; return }
-    if (-not (Confirm-Action "Move $($sel.Name) back to $($sel.Path)?`n`nThis needs $($sel.DisplaySize) free on $driveLetter. Close $($sel.Name) first." "Move back $($sel.Name)" 'Question')) { return }
-    Start-BackgroundJob -Status "Moving $($sel.Name) back to $driveLetter" -Context @{ NoCancel = $true } `
-        -Vars @{ P = $sel.Path } `
-        -Work { Invoke-AppMoveBack -Path $P -OnLine { param($t) $LogQueue.Enqueue(@($t, 'INFO')) } } `
-        -OnDone {
-            param($out)
-            $r = @($out | Where-Object { $_ -is [hashtable] }) | Select-Object -Last 1
-            if ($r -and $r.Success) { Log-Console $r.Message 'SUCCESS' }
-            else { $m = if ($r) { $r.Message } else { 'Move back did not report a result. Check the log above.' }; Log-Console $m 'ERROR'; Show-Info $m 'Diskman' 'Warning' }
-            Start-MoveAppsLoad
-        }
-})
+    if (-not (Confirm-Action $msg "Move $($Row.Name)" 'Question')) { return }
+    Start-BackgroundJob -Status "Moving $($Row.Name) to $drive" -Context @{ NoCancel = $true } `
+        -Vars @{ P = $Row.Path; D = $DriveRoot; J = $RecordPath; N = $Row.Name } `
+        -Work { Invoke-AppMove -Path $P -DriveRoot $D -Name $N -RecordPath $J -OnLine { param($t) $LogQueue.Enqueue(@($t, 'INFO')) } } `
+        -OnDone { param($out) Complete-AppMoveJob $out 'The move did not report a result. Check the log above.' }
+}
+
+function Start-AppMoveBack {
+    param($Row, [string]$RecordPath = (Get-MovedAppsRecordPath))
+    if (-not $Row -or -not $Row.IsMoved) { return }
+    if ($Row.NeedsAdmin -and -not $isAdmin) { Restart-AsAdministrator; return }
+    if (-not (Confirm-Action "Move $($Row.Name) back to $($Row.Path)?`n`nThis needs $($Row.DisplaySize) free on $driveLetter. Close $($Row.Name) first." "Move back $($Row.Name)" 'Question')) { return }
+    Start-BackgroundJob -Status "Moving $($Row.Name) back to $driveLetter" -Context @{ NoCancel = $true } `
+        -Vars @{ P = $Row.Path; J = $RecordPath } `
+        -Work { Invoke-AppMoveBack -Path $P -RecordPath $J -OnLine { param($t) $LogQueue.Enqueue(@($t, 'INFO')) } } `
+        -OnDone { param($out) Complete-AppMoveJob $out 'Move back did not report a result. Check the log above.' }
+}
+
+$btnMoveApp.add_Click({ if ($cmbMoveTarget.SelectedItem) { Start-AppMove -Row $gridMoveApps.SelectedItem -DriveRoot $cmbMoveTarget.SelectedItem.Tag } })
+$btnMoveBack.add_Click({ Start-AppMoveBack -Row $gridMoveApps.SelectedItem })
 
 # Overview and Space Explorer
 $gridTopFolders.add_SelectionChanged({ Show-OverviewSelection })

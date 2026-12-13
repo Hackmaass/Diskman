@@ -159,6 +159,7 @@ function Invoke-AppMove {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][string]$DriveRoot,
+        [string]$Name = '',
         [string[]]$AllowedRoots = (Get-AppMoveRoots),
         [string]$RecordPath = (Get-MovedAppsRecordPath),
         [scriptblock]$OnLine = $null
@@ -169,7 +170,7 @@ function Invoke-AppMove {
     $check = Test-AppMoveSource -Path $Path -AllowedRoots $AllowedRoots
     if (-not $check.Ok) { return & $fail "Not moved: $($check.Reason)" }
     $src = $check.FullPath
-    $name = Split-Path -Path $src -Leaf
+    $name = if ($Name) { $Name } else { Split-Path -Path $src -Leaf }   # the program's display name when the list gives one
 
     $drive = [System.IO.DriveInfo]::GetDrives() | Where-Object { $_.Name -ieq ($DriveRoot.TrimEnd('\') + '\') } | Select-Object -First 1
     if (-not (Test-InternalMoveDrive -Drive $drive)) {
@@ -241,7 +242,7 @@ function Invoke-AppMove {
         if ($renamed) { try { [System.IO.Directory]::Move($moving, $src) } catch { $stuck = $true } }
         if ($stuck) {
             # Keep the copy: with the original folder renamed, it may be the only working one
-            $m = "Not moved: $why Undo was incomplete: rename the folder $moving back to $name by hand (in File Explorer). Nothing was deleted; a full copy is also at $dest."
+            $m = "Not moved: $why Undo was incomplete: rename the folder $moving back to $(Split-Path -Path $src -Leaf) by hand (in File Explorer). Nothing was deleted; a full copy is also at $dest."
             & $say $m
             return @{ Success = $false; Message = $m }
         }
