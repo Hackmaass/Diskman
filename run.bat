@@ -10,7 +10,8 @@ if %errorLevel% neq 0 (
     echo =====================================================================
     echo.
     powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Start-Process cmd.exe -ArgumentList '/c \"\"%~f0\"\"' -Verb RunAs" 2>nul
-    if %errorLevel% equ 0 exit /b
+    rem errorlevel must be tested this way inside ( ): %errorLevel% here would be the value from before the block
+    if not errorlevel 1 exit /b
     echo [!] Administrator elevation was not granted or unavailable.
     echo [*] Launching Diskman in Standard User Mode...
     echo.
